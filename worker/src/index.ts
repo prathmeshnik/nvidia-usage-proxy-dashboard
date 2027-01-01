@@ -413,7 +413,7 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
               status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
               reasoning_tokens, text_tokens, tool_tokens, split_estimated
-       FROM logs WHERE ${where} AND status <> 0 ORDER BY ts DESC LIMIT 50`,
+       FROM logs WHERE ${where} AND status <> 0 ORDER BY ts DESC LIMIT 200`,
     ).bind(start, end, staleBefore).all(),
   ]);
 

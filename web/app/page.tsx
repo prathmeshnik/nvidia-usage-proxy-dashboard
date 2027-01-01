@@ -256,6 +256,16 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
   return (
     <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} role="img"
       aria-label={`Token usage over time: ${series.map((d) => `${d.day} ${fmt(d.in_tokens ?? 0)} in, ${fmt(d.out_tokens ?? 0)} out`).join("; ")}`}>
+      <defs>
+        <linearGradient id="cumFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#9be52b" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#9be52b" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id="barIn" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#b6f24a" />
+          <stop offset="100%" stopColor="#76b900" />
+        </linearGradient>
+      </defs>
       {ticks.map((t) => (
         <g key={t}>
           <line x1={padL} x2={W - padR} y1={y(t)} y2={y(t)} className="grid-line" />
@@ -702,6 +712,8 @@ export default function Page() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [chartMode, setChartMode] = useState<"cumulative" | "buckets">("cumulative");
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
+  const [recentPage, setRecentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [liveItems, setLiveItems] = useState<LiveItem[]>([]);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [now, setNow] = useState(() => Date.now());
@@ -950,6 +962,7 @@ export default function Page() {
       <div className="main-col">
       <header className="page-head">
         <div>
+          <p className="page-eyebrow">Overview</p>
           <h1 className="page-title">Usage</h1>
           <p className="muted page-sub">
             <span className="live-dot" aria-hidden="true" />
@@ -1102,15 +1115,22 @@ export default function Page() {
 
           <section className="panel">
             <h2>Recent requests</h2>
-            {data && data.recent.length > 0 ? (
+            {data && data.recent.length > 0 ? (() => {
+              const totalRows = data.recent.length;
+              const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+              const currentPage = Math.min(recentPage, totalPages);
+              const startIdx = (currentPage - 1) * pageSize;
+              const pageRows = data.recent.slice(startIdx, startIdx + pageSize);
+              return (
+              <>
               <div className="table-scroll">
                 <table className="recent-table">
                   <thead>
                     <tr><th>Time</th><th>Model</th><th>Key</th><th>In</th><th>Think</th><th>Text</th><th>Tools</th><th>Out</th><th>Total</th><th>TTFT</th><th>Tok/s</th><th>Latency</th><th>Status</th></tr>
                   </thead>
                   <tbody>
-                    {data.recent.map((r, i) => {
-                      const rowKey = `${r.ts}-${i}`;
+                    {pageRows.map((r, i) => {
+                      const rowKey = `${r.ts}-${startIdx + i}`;
                       const isOpen = expandedRow === rowKey;
                       return (
                         <Fragment key={rowKey}>
@@ -1159,7 +1179,45 @@ export default function Page() {
                   </tbody>
                 </table>
               </div>
-            ) : (
+              <div className="table-footer">
+                <span className="muted">
+                  Showing {startIdx + 1}–{Math.min(startIdx + pageSize, totalRows)} of {fmt(totalRows)}
+                </span>
+                <div className="pagination">
+                  <label className="page-size">
+                    <span className="muted">Rows</span>
+                    <select
+                      value={pageSize}
+                      onChange={(e) => { setPageSize(Number(e.target.value)); setRecentPage(1); }}
+                      aria-label="Rows per page"
+                    >
+                      {[25, 50].map((n) => <option key={n} value={n}>{n}</option>)}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="page-btn"
+                    disabled={currentPage <= 1}
+                    onClick={() => setRecentPage(currentPage - 1)}
+                  >
+                    Prev
+                  </button>
+                  <span className="page-info muted">
+                    Page {currentPage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="page-btn"
+                    disabled={currentPage >= totalPages}
+                    onClick={() => setRecentPage(currentPage + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+              </>
+              );
+            })() : (
               <p className="empty">No requests logged in this range.</p>
             )}
           </section>

@@ -207,6 +207,7 @@ export default function SettingsPage() {
       <div className="main-col">
       <header className="page-head">
         <div>
+          <p className="page-eyebrow">Configuration</p>
           <h1 className="page-title">Settings</h1>
           <p className="muted page-sub"><span className="live-dot" aria-hidden="true" />Keys are stored hashed — full values are shown only once, at creation.</p>
         </div>

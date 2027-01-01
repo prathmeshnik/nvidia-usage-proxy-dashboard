@@ -5,10 +5,23 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { API_URL } from "@/lib/api";
 
+function Icon({ name }: { name: "overview" | "models" | "settings" }) {
+  const paths = {
+    overview: <><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" /><rect x="9" y="2.5" width="4.5" height="4.5" rx="1" /><rect x="2.5" y="9" width="4.5" height="4.5" rx="1" /><rect x="9" y="9" width="4.5" height="4.5" rx="1" /></>,
+    models: <><path d="M8 1.8 14.2 5 8 8.2 1.8 5 8 1.8Z" /><path d="m1.8 8 6.2 3.2L14.2 8" /><path d="m1.8 11 6.2 3.2L14.2 11" /></>,
+    settings: <><path d="M2 4h7M11 4h3M2 12h3M7 12h7M2 8h2M6 8h8" /><circle cx="10" cy="4" r="1.4" /><circle cx="5" cy="12" r="1.4" /><circle cx="5" cy="8" r="1.4" /></>,
+  };
+  return (
+    <svg className="side-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {paths[name]}
+    </svg>
+  );
+}
+
 const LINKS = [
-  { href: "/", label: "Overview" },
-  { href: "/models", label: "Models" },
-  { href: "/settings", label: "Settings" },
+  { href: "/", label: "Overview", icon: "overview" },
+  { href: "/models", label: "Models", icon: "models" },
+  { href: "/settings", label: "Settings", icon: "settings" },
 ] as const;
 
 export default function Sidebar() {
@@ -27,12 +40,14 @@ export default function Sidebar() {
         <div className="side-section">Monitor</div>
         {LINKS.slice(0, 2).map((l) => (
           <Link key={l.href} href={l.href} className="side-link" aria-current={pathname === l.href ? "page" : undefined}>
+            <Icon name={l.icon} />
             {l.label}
           </Link>
         ))}
         <div className="side-section">Manage</div>
         {LINKS.slice(2).map((l) => (
           <Link key={l.href} href={l.href} className="side-link" aria-current={pathname === l.href ? "page" : undefined}>
+            <Icon name={l.icon} />
             {l.label}
           </Link>
         ))}
