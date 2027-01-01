@@ -1,3 +1,5 @@
+import { DurableObject } from "cloudflare:workers";
+
 interface Env {
   NVIDIA_API_KEY: string;
   // Comma-separated "label:key" pairs, e.g. "opencode:sk-proxy-xxx,laptop:sk-proxy-yyy".
@@ -10,10 +12,15 @@ interface Env {
 }
 
 /** Broadcasts proxy activity to connected dashboards. Hibernated when idle. */
-export class LiveFeed implements DurableObject {
-  constructor(private ctx: DurableObjectState) {}
-
-  async fetch(_req: Request): Promise<Response> {
+export class LiveFeed extends DurableObject {
+  async fetch(req: Request): Promise<Response> {
+    if (new URL(req.url).pathname === "/push") {
+      const msg = await req.text();
+      for (const ws of this.ctx.getWebSockets()) {
+        try { ws.send(msg); } catch { /* socket closing */ }
+      }
+      return new Response(null, { status: 204 });
+    }
     // Don't gate on the Upgrade header: it is absent for HTTP/2 extended-CONNECT
     // WebSockets. WebSocketPair itself throws for non-upgrade requests.
     let pair: WebSocketPair;
@@ -25,18 +32,13 @@ export class LiveFeed implements DurableObject {
     this.ctx.acceptWebSocket(pair[1]);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
-
-  async push(event: unknown): Promise<void> {
-    const msg = JSON.stringify(event);
-    for (const ws of this.ctx.getWebSockets()) {
-      try { ws.send(msg); } catch { /* socket closing */ }
-    }
-  }
 }
 
 function pushLive(env: Env, ctx: ExecutionContext, event: Record<string, unknown>): void {
   try {
-    ctx.waitUntil(env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global")).push(event));
+    const stub = env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global"));
+    const req = new Request("https://live/push", { method: "POST", body: JSON.stringify(event) });
+    ctx.waitUntil(stub.fetch(req).then((r) => r.body?.cancel()).catch(() => undefined));
   } catch { /* live feed is best-effort only */ }
 }
 
@@ -88,14 +90,22 @@ function usageReasoningTokens(usage: Usage | null | undefined): number | null {
 /** Splits completion tokens into reasoning / visible text / tool-call args.
  *  Exact reasoning from usage when the provider reports it; otherwise all
  *  buckets are estimated from streamed character counts (~4 chars/token). */
-function tokenSplit(completionTokens: number | null, reasoningExact: number | null, counts: SplitChars): TokenSplit {
+function tokenSplit(
+  completionTokens: number | null,
+  reasoningExact: number | null,
+  counts: SplitChars,
+  completionEstimated = false,
+): TokenSplit {
   const est = (n: number) => Math.round(n / 4);
   if (completionTokens != null) {
     const reasoning = Math.min(reasoningExact ?? est(counts.think), completionTokens);
     const tool = Math.min(est(counts.tool), completionTokens - reasoning);
     const text = completionTokens - reasoning - tool;
-    const estimated = reasoningExact === null && counts.think > 0 || counts.tool > 0;
+    const estimated = completionEstimated || (reasoningExact === null && counts.think > 0) || counts.tool > 0;
     return { reasoningTokens: reasoning, textTokens: text, toolTokens: tool, splitEstimated: estimated ? 1 : 0 };
+  }
+  if (reasoningExact === null && counts.think === 0 && counts.text === 0 && counts.tool === 0) {
+    return { reasoningTokens: null, textTokens: null, toolTokens: null, splitEstimated: 0 };
   }
   return {
     reasoningTokens: reasoningExact ?? est(counts.think),
@@ -296,17 +306,75 @@ async function finishLog(env: Env, id: number | null, row: LogRow): Promise<void
   }
 }
 
+const RANGE_SPECS: Record<string, { ms: number; bucketMs: number }> = {
+  "15m": { ms: 15 * 60_000, bucketMs: 30_000 },
+  "30m": { ms: 30 * 60_000, bucketMs: 60_000 },
+  "45m": { ms: 45 * 60_000, bucketMs: 60_000 },
+  "1h": { ms: 3_600_000, bucketMs: 120_000 },
+  "2h": { ms: 7_200_000, bucketMs: 300_000 },
+  "3h": { ms: 10_800_000, bucketMs: 300_000 },
+  "6h": { ms: 21_600_000, bucketMs: 600_000 },
+  "12h": { ms: 43_200_000, bucketMs: 1_800_000 },
+  "24h": { ms: 86_400_000, bucketMs: 3_600_000 },
+  "7d": { ms: 604_800_000, bucketMs: 21_600_000 },
+  "30d": { ms: 2_592_000_000, bucketMs: 86_400_000 },
+  "90d": { ms: 7_776_000_000, bucketMs: 86_400_000 },
+  "all": { ms: 0, bucketMs: 86_400_000 },
+};
+
+const CUSTOM_BUCKETS = [
+  30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000,
+  3_600_000, 7_200_000, 10_800_000, 21_600_000, 43_200_000, 86_400_000,
+];
+
+function bucketLabel(ts: number, bucketMs: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (bucketMs >= 86_400_000) return d.toISOString().slice(0, 10);
+  const date = d.toISOString().slice(0, 10);
+  const hm = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return bucketMs < 60_000 ? `${date} ${hm}:${pad(d.getUTCSeconds())}` : `${date} ${hm}`;
+}
+
 async function dashboard(req: Request, env: Env): Promise<Response> {
   if (!(await adminToken(req, env))) {
     return json({ error: "unauthorized" }, 401);
   }
-  const rawDays = Number(new URL(req.url).searchParams.get("days") ?? "7");
-  const days = [0, 1, 7, 30, 90].includes(rawDays) ? rawDays : 7;
-  const since = days === 0 ? 0 : Date.now() - days * 86_400_000;
-  // Adaptive resolution so short ranges still render a trend, not one point:
-  // Today = hourly, 7d = 6-hour buckets, otherwise daily. Zero-filled below.
-  const bucketMs = days === 1 ? 3_600_000 : days === 7 ? 6 * 3_600_000 : 86_400_000;
-  const slotCount = days === 1 ? 24 : days === 7 ? 28 : days === 30 ? 30 : days === 90 ? 90 : 0;
+  const params = new URL(req.url).searchParams;
+  const now = Date.now();
+  let start: number;
+  let end = now;
+  let bucketMs: number;
+  let rangeKey: string;
+
+  const rawFrom = params.get("from");
+  const rawTo = params.get("to");
+  if (rawFrom !== null && rawTo !== null) {
+    const from = Number(rawFrom);
+    const to = Number(rawTo);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || from < 0) {
+      return json({ error: "invalid custom range" }, 400);
+    }
+    start = from;
+    end = to;
+    const span = end - start;
+    bucketMs = CUSTOM_BUCKETS.find((b) => span / b <= 40) ?? 86_400_000;
+    rangeKey = "custom";
+  } else {
+    let key = params.get("range");
+    if (!key) {
+      const days = Number(params.get("days") ?? "7");
+      key = days === 0 ? "all" : days === 1 ? "24h" : days === 7 ? "7d" : days === 30 ? "30d" : days === 90 ? "90d" : "7d";
+    }
+    const spec = RANGE_SPECS[key] ?? RANGE_SPECS["7d"];
+    rangeKey = RANGE_SPECS[key] ? key : "7d";
+    start = rangeKey === "all" ? 0 : now - spec.ms;
+    bucketMs = spec.bucketMs;
+  }
+
+  // Exclude model discovery noise and stale rows whose stream never finalized.
+  const staleBefore = now - 600_000;
+  const where = "ts >= ? AND ts <= ? AND path NOT LIKE '/v1/models%' AND (status <> 0 OR ts >= ?)";
 
   const [summary, timeseries, byModel, byKey, recent] = await Promise.all([
     env.DB.prepare(
@@ -321,54 +389,51 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
               COALESCE(AVG(CASE WHEN gen_ms > 0 THEN completion_tokens * 1000.0 / gen_ms END), 0) AS avg_tps,
               COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS errors,
               COALESCE(SUM(CASE WHEN status <> 0 AND total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS missing_usage
-       FROM logs WHERE ts >= ?`,
-    ).bind(since).first(),
+       FROM logs WHERE ${where}`,
+    ).bind(start, end, staleBefore).first(),
     env.DB.prepare(
       `SELECT CAST(ts / ? AS INTEGER) * ? AS bucket_ts,
               COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens,
               COALESCE(SUM(prompt_tokens), 0) AS in_tokens,
               COALESCE(SUM(completion_tokens), 0) AS out_tokens
-       FROM logs WHERE ts >= ? GROUP BY bucket_ts ORDER BY bucket_ts`,
-    ).bind(bucketMs, bucketMs, since).all<{
+       FROM logs WHERE ${where} GROUP BY bucket_ts ORDER BY bucket_ts`,
+    ).bind(bucketMs, bucketMs, start, end, staleBefore).all<{
       bucket_ts: number; requests: number; tokens: number; in_tokens: number; out_tokens: number;
     }>(),
     env.DB.prepare(
       `SELECT COALESCE(model, 'unknown') AS model, COUNT(*) AS requests,
               COALESCE(SUM(total_tokens), 0) AS tokens
-       FROM logs WHERE ts >= ? GROUP BY model ORDER BY tokens DESC LIMIT 10`,
-    ).bind(since).all(),
+       FROM logs WHERE ${where} GROUP BY model ORDER BY tokens DESC LIMIT 10`,
+    ).bind(start, end, staleBefore).all(),
     env.DB.prepare(
       `SELECT key_label, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens
-       FROM logs WHERE ts >= ? GROUP BY key_label ORDER BY tokens DESC`,
-    ).bind(since).all(),
+       FROM logs WHERE ${where} GROUP BY key_label ORDER BY tokens DESC`,
+    ).bind(start, end, staleBefore).all(),
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
               status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
               reasoning_tokens, text_tokens, tool_tokens, split_estimated
-       FROM logs WHERE ts >= ? ORDER BY ts DESC LIMIT 50`,
-    ).bind(since).all(),
+       FROM logs WHERE ${where} AND status <> 0 ORDER BY ts DESC LIMIT 50`,
+    ).bind(start, end, staleBefore).all(),
   ]);
 
   // Zero-fill missing buckets so the chart always has a continuous axis.
   const byBucket = new Map(timeseries.results.map((r) => [r.bucket_ts, r]));
-  const nowBucket = Math.floor(Date.now() / bucketMs) * bucketMs;
+  const endBucket = Math.floor(end / bucketMs) * bucketMs;
   let startBucket: number;
-  if (days === 0) {
-    const first = timeseries.results[0]?.bucket_ts ?? nowBucket;
-    startBucket = Math.max(first, nowBucket - 365 * 86_400_000);
+  if (rangeKey === "all") {
+    const first = timeseries.results[0]?.bucket_ts ?? endBucket;
+    startBucket = Math.max(first, endBucket - 365 * 86_400_000);
   } else {
-    startBucket = nowBucket - (slotCount - 1) * bucketMs;
+    const bucketCount = Math.max(1, Math.ceil((end - start) / bucketMs));
+    startBucket = endBucket - (bucketCount - 1) * bucketMs;
   }
   const filledSeries: { day: string; requests: number; tokens: number; in_tokens: number; out_tokens: number }[] = [];
   if (timeseries.results.length > 0) {
-    for (let b = startBucket; b <= nowBucket; b += bucketMs) {
+    for (let b = startBucket; b <= endBucket; b += bucketMs) {
       const row = byBucket.get(b);
-      const d = new Date(b);
-      const label = bucketMs === 86_400_000
-        ? d.toISOString().slice(0, 10)
-        : `${d.toISOString().slice(0, 13).replace("T", " ")}:00`;
       filledSeries.push({
-        day: label,
+        day: bucketLabel(b, bucketMs),
         requests: row?.requests ?? 0,
         tokens: row?.tokens ?? 0,
         in_tokens: row?.in_tokens ?? 0,
@@ -378,7 +443,9 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
   }
 
   return json({
-    rangeDays: days,
+    rangeDays: rangeKey === "all" ? 0 : rangeKey === "24h" ? 1 : rangeKey === "7d" ? 7 : rangeKey === "30d" ? 30 : rangeKey === "90d" ? 90 : 1,
+    rangeKey,
+    bucketMs,
     summary,
     timeseries: filledSeries,
     byModel: byModel.results,
@@ -523,17 +590,21 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     }
   }
 
+  // Model discovery and other GETs carry no token usage; keep them out of logs and live feed.
+  const track = req.method === "POST";
   const requestBytes = bodyText ? new TextEncoder().encode(bodyText).length : 0;
-  pushLive(env, ctx, {
-    type: "started", id: reqId, ts: start, model, keyLabel: label,
-    path: url.pathname, stream, estPromptTokens, requestBytes,
-  });
+  if (track) {
+    pushLive(env, ctx, {
+      type: "started", id: reqId, ts: start, model, keyLabel: label,
+      path: url.pathname, stream, estPromptTokens, requestBytes,
+    });
+  }
 
-  const logId = await insertStart(env, {
+  const logId = track ? await insertStart(env, {
     ts: start, keyLabel: label, path: url.pathname, model,
     promptTokens: null, completionTokens: null, totalTokens: null,
     status: 0, latencyMs: 0, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail: null,
-  });
+  }) : null;
 
   const headers = new Headers(req.headers);
   headers.delete("host");
@@ -552,18 +623,22 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   } catch (e) {
     const latencyMs = Date.now() - start;
     const errorDetail = cleanErrorDetail(502, `upstream unreachable: ${e instanceof Error ? e.message : String(e)}`);
-    pushLive(env, ctx, {
-      type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
-      status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
-      latencyMs, ttftMs: null, genMs: null, errorDetail, requestBytes, responseBytes: 0,
-    });
-    ctx.waitUntil(finishLog(env, logId, {
-      ts: start, keyLabel: label, path: url.pathname, model,
-      promptTokens: null, completionTokens: null, totalTokens: null,
-      status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
-    }));
+    if (track) {
+      pushLive(env, ctx, {
+        type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+        status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
+        latencyMs, ttftMs: null, genMs: null, errorDetail, requestBytes, responseBytes: 0,
+      });
+      ctx.waitUntil(finishLog(env, logId, {
+        ts: start, keyLabel: label, path: url.pathname, model,
+        promptTokens: null, completionTokens: null, totalTokens: null,
+        status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
+      }));
+    }
     return json({ error: { message: `upstream unreachable: ${String(e)}`, type: "api_error" } }, 502);
   }
+
+  if (!track) return upstream;
 
   const isStream = stream && upstream.body && (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
   const baseRow = (): Omit<LogRow, "promptTokens" | "completionTokens" | "totalTokens" | "ttftMs" | "genMs" | "latencyMs" | "errorDetail"> => ({
@@ -632,68 +707,96 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         }
       } catch { /* keepalive / partial */ }
     };
-    const transform = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        if (ttftMs === null) ttftMs = Date.now() - start;
-        chunks++;
-        responseBytes += chunk.byteLength;
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        lines.forEach(handleLine);
-        const now = Date.now();
-        if (now - lastPush > 250) {
-          lastPush = now;
-          const estThink = counts.think / 4, estText = counts.text / 4, estTool = counts.tool / 4;
-          samples.push({ ts: now, think: estThink, text: estText, tool: estTool });
-          while (samples.length > 1 && now - samples[0].ts > 2000) samples.shift();
-          const first = samples[0];
-          const elapsed = first && now > first.ts ? (now - first.ts) / 1000 : 0;
-          const rate = (cur: number, base: number) => (elapsed > 0 ? Math.max(0, (cur - base) / elapsed) : 0);
-          const estThinkingRate = first ? rate(estThink, first.think) : 0;
-          const estTextRate = first ? rate(estText, first.text) : 0;
-          const estToolRate = first ? rate(estTool, first.tool) : 0;
-          pushLive(env, ctx, {
-            type: "progress", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
-            elapsedMs: now - start, ttftMs, chunks,
-            chars: counts.think + counts.text + counts.tool,
-            estPromptTokens, requestBytes, responseBytes,
-            estThinkingTokens: estThink, estTextTokens: estText, estToolTokens: estTool,
-            estOutTokens: estThink + estText + estTool,
-            estThinkingRate, estTextRate, estToolRate, estRateRecent: estThinkingRate + estTextRate + estToolRate,
-            promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
-            completionTokens: usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null,
-          });
-        }
-        controller.enqueue(chunk);
-      },
-      flush() {
-        buffer += decoder.decode();
-        if (buffer) buffer.split("\n").forEach(handleLine);
-        const latencyMs = Date.now() - start;
-        const promptTokens = usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null;
-        const completionTokens = usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null;
-        const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
-        const split = tokenSplit(completionTokens, reasoningExact, counts);
-        const genMs = ttftMs !== null ? latencyMs - ttftMs : null;
-        const errorDetail = streamError
-          ? cleanErrorDetail(upstream.status, streamError)
-          : upstream.status >= 400
-            ? cleanErrorDetail(upstream.status, "stream ended with an error")
-            : null;
+    let finalized = false;
+    const processChunk = (chunk: Uint8Array) => {
+      if (ttftMs === null) ttftMs = Date.now() - start;
+      chunks++;
+      responseBytes += chunk.byteLength;
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(handleLine);
+      const now = Date.now();
+      if (now - lastPush > 250) {
+        lastPush = now;
+        const estThink = counts.think / 4, estText = counts.text / 4, estTool = counts.tool / 4;
+        samples.push({ ts: now, think: estThink, text: estText, tool: estTool });
+        while (samples.length > 1 && now - samples[0].ts > 2000) samples.shift();
+        const first = samples[0];
+        const elapsed = first && now > first.ts ? (now - first.ts) / 1000 : 0;
+        const rate = (cur: number, base: number) => (elapsed > 0 ? Math.max(0, (cur - base) / elapsed) : 0);
+        const estThinkingRate = first ? rate(estThink, first.think) : 0;
+        const estTextRate = first ? rate(estText, first.text) : 0;
+        const estToolRate = first ? rate(estTool, first.tool) : 0;
         pushLive(env, ctx, {
-          type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
-          status: upstream.status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
-          requestBytes, responseBytes, ...split,
+          type: "progress", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+          elapsedMs: now - start, ttftMs, chunks,
+          chars: counts.think + counts.text + counts.tool,
+          estPromptTokens, requestBytes, responseBytes,
+          estThinkingTokens: estThink, estTextTokens: estText, estToolTokens: estTool,
+          estOutTokens: estThink + estText + estTool,
+          estThinkingRate, estTextRate, estToolRate, estRateRecent: estThinkingRate + estTextRate + estToolRate,
+          promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
+          completionTokens: usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null,
         });
-        ctx.waitUntil(finishLog(env, logId, {
-          ...baseRow(),
-          promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
-          ...split,
-        }));
+      }
+    };
+    const finalize = (statusOverride?: number, errorOverride?: string | null) => {
+      if (finalized) return;
+      finalized = true;
+      buffer += decoder.decode();
+      if (buffer) buffer.split("\n").forEach(handleLine);
+      const latencyMs = Date.now() - start;
+      const promptTokens = usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? estPromptTokens;
+      const exactCompletion = usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null;
+      const streamedChars = counts.think + counts.text + counts.tool;
+      const completionTokens = exactCompletion ?? (streamedChars > 0 ? Math.round(streamedChars / 4) : null);
+      const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
+      const split = tokenSplit(completionTokens, reasoningExact, counts, exactCompletion === null);
+      const genMs = ttftMs !== null ? latencyMs - ttftMs : null;
+      const status = statusOverride ?? upstream.status;
+      const errorDetail = errorOverride ?? (streamError
+        ? cleanErrorDetail(status, streamError)
+        : status >= 400
+          ? cleanErrorDetail(status, "stream ended with an error")
+          : null);
+      pushLive(env, ctx, {
+        type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+        status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
+        requestBytes, responseBytes, ...split,
+      });
+      ctx.waitUntil(finishLog(env, logId, {
+        ...baseRow(),
+        status,
+        promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
+        ...split,
+      }));
+    };
+    const reader = upstream.body!.getReader();
+    const bodyStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            finalize();
+            controller.close();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            processChunk(value);
+            controller.enqueue(value);
+          }
+        } catch (e) {
+          finalize(502, cleanErrorDetail(502, `upstream stream failed: ${e instanceof Error ? e.message : String(e)}`));
+          controller.error(e);
+        }
+      },
+      async cancel(reason) {
+        try { await reader.cancel(reason); } catch { /* already closed */ }
+        finalize(499, cleanErrorDetail(499, "client disconnected"));
       },
     });
-    return new Response(upstream.body.pipeThrough(transform), {
+    return new Response(bodyStream, {
       status: upstream.status,
       headers: upstream.headers,
     });

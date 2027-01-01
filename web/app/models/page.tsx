@@ -43,7 +43,7 @@ export default function ModelsPage() {
           setError(e instanceof Error ? e.message : "Failed to load models.");
         }
       });
-    fetchDashboard(token, 0)
+    fetchDashboard(token, "all")
       .then((d) => setUsage(new Map(d.byModel.map((r) => [r.model ?? "", { tokens: r.tokens, requests: r.requests }]))))
       .catch(() => { /* usage column is best-effort */ });
   }, [token]);

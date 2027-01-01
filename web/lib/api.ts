@@ -49,6 +49,8 @@ export interface LogRow {
 
 export interface DashboardData {
   rangeDays: number;
+  rangeKey?: string;
+  bucketMs?: number;
   summary: Summary;
   timeseries: DayPoint[];
   byModel: BreakdownRow[];
@@ -127,8 +129,20 @@ export async function fetchModels(token: string): Promise<string[]> {
   return body.models ?? [];
 }
 
-export async function fetchDashboard(token: string, days: number): Promise<DashboardData> {
-  const res = await fetch(`${API_URL}/api/dashboard?days=${days}`, {
+export async function fetchDashboard(
+  token: string,
+  range: string,
+  fromMs?: number,
+  toMs?: number,
+): Promise<DashboardData> {
+  const params = new URLSearchParams();
+  if (range === "custom" && fromMs !== undefined && toMs !== undefined) {
+    params.set("from", String(fromMs));
+    params.set("to", String(toMs));
+  } else {
+    params.set("range", range);
+  }
+  const res = await fetch(`${API_URL}/api/dashboard?${params.toString()}`, {
     headers: { "X-Dashboard-Token": token },
     cache: "no-store",
   });
