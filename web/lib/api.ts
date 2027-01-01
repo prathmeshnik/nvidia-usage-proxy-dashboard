@@ -3,6 +3,8 @@ export interface Summary {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  reasoning_tokens: number;
+  tool_tokens: number;
   avg_latency_ms: number;
   avg_ttft_ms: number;
   avg_tps: number;
@@ -39,6 +41,10 @@ export interface LogRow {
   gen_ms: number | null;
   stream: number;
   error_detail: string | null;
+  reasoning_tokens: number | null;
+  text_tokens: number | null;
+  tool_tokens: number | null;
+  split_estimated: number;
 }
 
 export interface DashboardData {

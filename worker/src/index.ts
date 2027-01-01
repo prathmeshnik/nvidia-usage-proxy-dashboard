@@ -44,12 +44,27 @@ interface Usage {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
+  completion_tokens_details?: { reasoning_tokens?: number };
   // Anthropic Messages API shape (Claude Code passthrough)
   input_tokens?: number;
   output_tokens?: number;
+  output_tokens_details?: { thinking_tokens?: number };
 }
 
-interface LogRow {
+interface SplitChars {
+  think: number;
+  text: number;
+  tool: number;
+}
+
+interface TokenSplit {
+  reasoningTokens?: number | null;
+  textTokens?: number | null;
+  toolTokens?: number | null;
+  splitEstimated?: number;
+}
+
+interface LogRow extends TokenSplit {
   ts: number;
   keyLabel: string;
   path: string;
@@ -63,6 +78,59 @@ interface LogRow {
   genMs: number | null;
   stream: number;
   errorDetail: string | null;
+}
+
+function usageReasoningTokens(usage: Usage | null | undefined): number | null {
+  const v = usage?.completion_tokens_details?.reasoning_tokens ?? usage?.output_tokens_details?.thinking_tokens;
+  return v != null ? v : null;
+}
+
+/** Splits completion tokens into reasoning / visible text / tool-call args.
+ *  Exact reasoning from usage when the provider reports it; otherwise all
+ *  buckets are estimated from streamed character counts (~4 chars/token). */
+function tokenSplit(completionTokens: number | null, reasoningExact: number | null, counts: SplitChars): TokenSplit {
+  const est = (n: number) => Math.round(n / 4);
+  if (completionTokens != null) {
+    const reasoning = Math.min(reasoningExact ?? est(counts.think), completionTokens);
+    const tool = Math.min(est(counts.tool), completionTokens - reasoning);
+    const text = completionTokens - reasoning - tool;
+    const estimated = reasoningExact === null && counts.think > 0 || counts.tool > 0;
+    return { reasoningTokens: reasoning, textTokens: text, toolTokens: tool, splitEstimated: estimated ? 1 : 0 };
+  }
+  return {
+    reasoningTokens: reasoningExact ?? est(counts.think),
+    textTokens: est(counts.text),
+    toolTokens: est(counts.tool),
+    splitEstimated: 1,
+  };
+}
+
+/** Character counts by kind for a non-streaming response body. */
+function responseSplitChars(parsed: unknown): SplitChars {
+  const counts: SplitChars = { think: 0, text: 0, tool: 0 };
+  if (!parsed || typeof parsed !== "object") return counts;
+  const obj = parsed as Record<string, unknown>;
+  // Anthropic Messages shape: content is an array of typed blocks.
+  if (Array.isArray(obj.content)) {
+    for (const block of obj.content) {
+      if (!block || typeof block !== "object") continue;
+      const b = block as Record<string, unknown>;
+      if (b.type === "thinking") counts.think += sumStringLengths(b.thinking);
+      else if (b.type === "text") counts.text += sumStringLengths(b.text);
+      else if (b.type === "tool_use") counts.tool += sumStringLengths(b.input);
+    }
+    return counts;
+  }
+  // OpenAI Chat Completions shape.
+  const choices = obj.choices as { message?: Record<string, unknown> }[] | undefined;
+  const msg = choices?.[0]?.message;
+  if (msg) {
+    counts.text += sumStringLengths(msg.content);
+    counts.think += sumStringLengths(msg.reasoning_content) + sumStringLengths(msg.reasoning);
+    const toolCalls = msg.tool_calls as { function?: { arguments?: unknown } }[] | undefined;
+    for (const tc of toolCalls ?? []) counts.tool += sumStringLengths(tc.function?.arguments);
+  }
+  return counts;
 }
 
 /** One-line, length-capped upstream error text (message only, never bodies/prompts). */
@@ -167,17 +235,64 @@ async function log(env: Env, row: LogRow): Promise<void> {
   try {
     await env.DB.prepare(
       `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
-        total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
+        reasoning_tokens, text_tokens, tool_tokens, split_estimated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
         row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
+        row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
       )
       .run();
   } catch (e) {
     // Logging must never break the proxied request.
     console.error("log failed", e);
+  }
+}
+
+/** Inserts the in-flight row (status 0) so dashboards can show running requests
+ *  via polling even if a WebSocket event is missed. Returns the row id. */
+async function insertStart(env: Env, row: LogRow): Promise<number | null> {
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
+        total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
+        reasoning_tokens, text_tokens, tool_tokens, split_estimated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
+        row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
+        row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
+      )
+      .run();
+    return res.meta.last_row_id ?? null;
+  } catch (e) {
+    console.error("insert start failed", e);
+    return null;
+  }
+}
+
+async function finishLog(env: Env, id: number | null, row: LogRow): Promise<void> {
+  if (id === null) {
+    await log(env, row);
+    return;
+  }
+  try {
+    await env.DB.prepare(
+      `UPDATE logs SET model = ?, prompt_tokens = ?, completion_tokens = ?, total_tokens = ?,
+        status = ?, latency_ms = ?, ttft_ms = ?, gen_ms = ?, error_detail = ?,
+        reasoning_tokens = ?, text_tokens = ?, tool_tokens = ?, split_estimated = ? WHERE id = ?`,
+    )
+      .bind(
+        row.model, row.promptTokens, row.completionTokens, row.totalTokens,
+        row.status, row.latencyMs, row.ttftMs, row.genMs, row.errorDetail,
+        row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0, id,
+      )
+      .run();
+  } catch (e) {
+    console.error("finish log failed", e);
   }
 }
 
@@ -199,11 +314,13 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
               COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
               COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
               COALESCE(SUM(total_tokens), 0) AS total_tokens,
-              COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
+              COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+              COALESCE(SUM(tool_tokens), 0) AS tool_tokens,
+              COALESCE(AVG(CASE WHEN status <> 0 THEN latency_ms END), 0) AS avg_latency_ms,
               COALESCE(AVG(ttft_ms), 0) AS avg_ttft_ms,
               COALESCE(AVG(CASE WHEN gen_ms > 0 THEN completion_tokens * 1000.0 / gen_ms END), 0) AS avg_tps,
               COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS errors,
-              COALESCE(SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS missing_usage
+              COALESCE(SUM(CASE WHEN status <> 0 AND total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS missing_usage
        FROM logs WHERE ts >= ?`,
     ).bind(since).first(),
     env.DB.prepare(
@@ -226,7 +343,8 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
     ).bind(since).all(),
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
-              status, latency_ms, ttft_ms, gen_ms, stream, error_detail
+              status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
+              reasoning_tokens, text_tokens, tool_tokens, split_estimated
        FROM logs WHERE ts >= ? ORDER BY ts DESC LIMIT 50`,
     ).bind(since).all(),
   ]);
@@ -405,9 +523,16 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     }
   }
 
+  const requestBytes = bodyText ? new TextEncoder().encode(bodyText).length : 0;
   pushLive(env, ctx, {
     type: "started", id: reqId, ts: start, model, keyLabel: label,
-    path: url.pathname, stream, estPromptTokens,
+    path: url.pathname, stream, estPromptTokens, requestBytes,
+  });
+
+  const logId = await insertStart(env, {
+    ts: start, keyLabel: label, path: url.pathname, model,
+    promptTokens: null, completionTokens: null, totalTokens: null,
+    status: 0, latencyMs: 0, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail: null,
   });
 
   const headers = new Headers(req.headers);
@@ -430,9 +555,9 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     pushLive(env, ctx, {
       type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
       status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
-      latencyMs, ttftMs: null, genMs: null, errorDetail,
+      latencyMs, ttftMs: null, genMs: null, errorDetail, requestBytes, responseBytes: 0,
     });
-    ctx.waitUntil(log(env, {
+    ctx.waitUntil(finishLog(env, logId, {
       ts: start, keyLabel: label, path: url.pathname, model,
       promptTokens: null, completionTokens: null, totalTokens: null,
       status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
@@ -449,10 +574,13 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     let usage: Usage | null = null;
     let anthropicIn: number | null = null;
     let anthropicOut: number | null = null;
+    let reasoningExact: number | null = null;
     let ttftMs: number | null = null;
     let streamError: string | null = null;
     let chunks = 0;
-    let chars = 0;
+    const counts: SplitChars = { think: 0, text: 0, tool: 0 };
+    let responseBytes = 0;
+    const samples: { ts: number; think: number; text: number; tool: number }[] = [];
     let lastPush = 0;
     let buffer = "";
     const decoder = new TextDecoder();
@@ -474,29 +602,33 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         if (data.error?.message) {
           streamError = data.error.type ? `${data.error.message} (${data.error.type})` : data.error.message;
         }
-        if (data.usage) usage = data.usage;
+        if (data.usage) {
+          usage = data.usage;
+          reasoningExact = usageReasoningTokens(data.usage) ?? reasoningExact;
+        }
         if (data.model) model = data.model;
         // Progress signal only — exact tokens arrive in the final usage chunk.
-        // Count visible text plus reasoning and tool-call arguments, which is
-        // most of what coding agents emit (and what their TPS counters count).
-        let pieceLen = 0;
+        // Count visible text, reasoning, and tool-call arguments separately so
+        // live stats can show a per-kind split.
         const d = data.choices?.[0]?.delta;
         if (d) {
-          pieceLen += deltaTextLength(d.content) + deltaTextLength(d.reasoning_content) + deltaTextLength(d.reasoning);
-          for (const tc of d.tool_calls ?? []) pieceLen += deltaTextLength(tc.function?.arguments);
+          counts.text += deltaTextLength(d.content);
+          counts.think += deltaTextLength(d.reasoning_content) + deltaTextLength(d.reasoning);
+          for (const tc of d.tool_calls ?? []) counts.tool += deltaTextLength(tc.function?.arguments);
         }
         if (data.delta) {
-          pieceLen += deltaTextLength(data.delta.text) + deltaTextLength(data.delta.thinking)
-            + deltaTextLength(data.delta.partial_json);
+          counts.text += deltaTextLength(data.delta.text);
+          counts.think += deltaTextLength(data.delta.thinking);
+          counts.tool += deltaTextLength(data.delta.partial_json);
         }
-        chars += pieceLen;
         // Anthropic stream: input usage arrives on message_start, output on message_delta.
         if (data.type === "message_start" && data.message?.usage) {
           anthropicIn = data.message.usage.input_tokens ?? anthropicIn;
           if (data.message.model) model = data.message.model;
         }
-        if (data.type === "message_delta" && data.usage?.output_tokens != null) {
-          anthropicOut = data.usage.output_tokens;
+        if (data.type === "message_delta") {
+          if (data.usage?.output_tokens != null) anthropicOut = data.usage.output_tokens;
+          reasoningExact = usageReasoningTokens(data.usage) ?? reasoningExact;
         }
       } catch { /* keepalive / partial */ }
     };
@@ -504,16 +636,33 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       transform(chunk, controller) {
         if (ttftMs === null) ttftMs = Date.now() - start;
         chunks++;
+        responseBytes += chunk.byteLength;
         buffer += decoder.decode(chunk, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
         lines.forEach(handleLine);
-        if (Date.now() - lastPush > 500) {
-          lastPush = Date.now();
+        const now = Date.now();
+        if (now - lastPush > 250) {
+          lastPush = now;
+          const estThink = counts.think / 4, estText = counts.text / 4, estTool = counts.tool / 4;
+          samples.push({ ts: now, think: estThink, text: estText, tool: estTool });
+          while (samples.length > 1 && now - samples[0].ts > 2000) samples.shift();
+          const first = samples[0];
+          const elapsed = first && now > first.ts ? (now - first.ts) / 1000 : 0;
+          const rate = (cur: number, base: number) => (elapsed > 0 ? Math.max(0, (cur - base) / elapsed) : 0);
+          const estThinkingRate = first ? rate(estThink, first.think) : 0;
+          const estTextRate = first ? rate(estText, first.text) : 0;
+          const estToolRate = first ? rate(estTool, first.tool) : 0;
           pushLive(env, ctx, {
             type: "progress", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
-            elapsedMs: Date.now() - start, ttftMs, chunks, chars, estPromptTokens,
+            elapsedMs: now - start, ttftMs, chunks,
+            chars: counts.think + counts.text + counts.tool,
+            estPromptTokens, requestBytes, responseBytes,
+            estThinkingTokens: estThink, estTextTokens: estText, estToolTokens: estTool,
+            estOutTokens: estThink + estText + estTool,
+            estThinkingRate, estTextRate, estToolRate, estRateRecent: estThinkingRate + estTextRate + estToolRate,
             promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
+            completionTokens: usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null,
           });
         }
         controller.enqueue(chunk);
@@ -525,6 +674,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         const promptTokens = usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null;
         const completionTokens = usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null;
         const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
+        const split = tokenSplit(completionTokens, reasoningExact, counts);
         const genMs = ttftMs !== null ? latencyMs - ttftMs : null;
         const errorDetail = streamError
           ? cleanErrorDetail(upstream.status, streamError)
@@ -534,10 +684,12 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         pushLive(env, ctx, {
           type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
           status: upstream.status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
+          requestBytes, responseBytes, ...split,
         });
-        ctx.waitUntil(log(env, {
+        ctx.waitUntil(finishLog(env, logId, {
           ...baseRow(),
           promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
+          ...split,
         }));
       },
     });
@@ -562,6 +714,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       const promptTokens = usage?.prompt_tokens ?? usage?.input_tokens ?? null;
       const completionTokens = usage?.completion_tokens ?? usage?.output_tokens ?? null;
       const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
+      const split = tokenSplit(completionTokens, usageReasoningTokens(usage), responseSplitChars(parsed));
       const errorDetail = upstream.status >= 400
         ? cleanErrorDetail(upstream.status, errorMessageOf(parsed, text))
         : null;
@@ -569,11 +722,13 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: upstream.status, promptTokens, completionTokens, totalTokens,
         latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
+        requestBytes, responseBytes: new TextEncoder().encode(text).length, ...split,
       });
-      return log(env, {
+      return finishLog(env, logId, {
         ...baseRow(),
         promptTokens, completionTokens, totalTokens,
         latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
+        ...split,
       });
     }).catch(() => undefined));
   }

@@ -40,7 +40,7 @@ function Onboarding() {
       <ol className="steps">
         <li>Point any OpenAI-compatible client at the proxy base URL below.</li>
         <li>Authenticate with your <code>sk-proxy-…</code> key instead of the NVIDIA key. The Worker swaps in the real key server-side.</li>
-        <li>Requests appear here automatically (refreshes every 15 seconds).</li>
+        <li>Requests appear here automatically (refreshes every 5 seconds).</li>
       </ol>
       <div className="code-grid">
         <div>
@@ -190,7 +190,7 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
   );
 }
 
-const SHARE_COLORS = ["#76b900", "#3291ff", "#ededed", "#f5a623", "#d4365c", "#00b8a9", "#8a94a6", "#7c5cff"];
+const SHARE_COLORS = ["#76b900", "#5a8f1a", "#c9d1c2", "#8d9888", "#5f6a5a", "#3f473c", "#2e352b", "#232822"];
 
 function ModelShare({ rows }: { rows: DashboardData["byModel"] }) {
   const total = rows.reduce((a, r) => a + r.tokens, 0);
@@ -234,10 +234,36 @@ interface LiveItem {
   latencyMs?: number;
   genMs?: number | null;
   errorDetail?: string | null;
+  requestBytes?: number | null;
+  responseBytes?: number | null;
+  estOutTokens?: number | null;
+  estRateRecent?: number | null;
+  estThinkingTokens?: number | null;
+  estTextTokens?: number | null;
+  estToolTokens?: number | null;
+  estThinkingRate?: number | null;
+  estTextRate?: number | null;
+  estToolRate?: number | null;
+  reasoningTokens?: number | null;
+  textTokens?: number | null;
+  toolTokens?: number | null;
+  splitEstimated?: number;
 }
 
 function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; now: number }) {
-  const running = items.filter((i) => i.state === "running").length;
+  const runningItems = items.filter((i) => i.state === "running");
+  const running = runningItems.length;
+  const sumRunning = (fn: (i: LiveItem) => number) => runningItems.reduce((n, i) => n + fn(i), 0);
+  const liveInput = sumRunning((i) => i.promptTokens ?? i.estPromptTokens ?? 0);
+  const liveInputEstimated = runningItems.some((i) => i.promptTokens == null);
+  const liveThink = sumRunning((i) => i.estThinkingTokens ?? 0);
+  const liveText = sumRunning((i) => i.estTextTokens ?? 0);
+  const liveTool = sumRunning((i) => i.estToolTokens ?? 0);
+  const liveThinkRate = sumRunning((i) => i.estThinkingRate ?? 0);
+  const liveTextRate = sumRunning((i) => i.estTextRate ?? 0);
+  const liveToolRate = sumRunning((i) => i.estToolRate ?? 0);
+  const liveTotalRate = sumRunning((i) => i.estRateRecent ?? 0);
+  const mixTotal = liveThink + liveText + liveTool;
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -246,7 +272,7 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
       return next;
     });
   return (
-    <section className="panel" aria-label="Live activity">
+    <section className="panel live-panel" aria-label="Live activity">
       <div className="chart-head">
         <h2>
           Live activity{" "}
@@ -258,37 +284,112 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
         </h2>
         <span className="muted">started → first token → completed, as requests happen</span>
       </div>
+      {running > 0 ? (
+        <>
+          <div className="live-metrics live-totals" aria-label="Live totals across in-flight requests">
+            <div className="live-metric">
+              <span>Input{running > 1 ? " (all)" : ""}</span>
+              <strong>{liveInputEstimated ? "~" : ""}{fmt(liveInput)}</strong>
+            </div>
+            <div className="live-metric">
+              <span><i className="mix-dot mix-think" aria-hidden="true" />Thinking · {fmt1(liveThinkRate)} tok/s</span>
+              <strong>{fmt(liveThink)}</strong>
+            </div>
+            <div className="live-metric">
+              <span><i className="mix-dot mix-text" aria-hidden="true" />Output · {fmt1(liveTextRate)} tok/s</span>
+              <strong>{fmt(liveText)}</strong>
+            </div>
+            <div className="live-metric">
+              <span><i className="mix-dot mix-tool" aria-hidden="true" />Tools · {fmt1(liveToolRate)} tok/s</span>
+              <strong>{fmt(liveTool)}</strong>
+            </div>
+            {mixTotal > 0 ? (
+              <div
+                className="mix-bar"
+                role="img"
+                aria-label={`Generated tokens: ${fmt(liveThink)} thinking, ${fmt(liveText)} output, ${fmt(liveTool)} tools`}
+              >
+                <span className="mix-think" style={{ width: `${(liveThink / mixTotal) * 100}%` }} />
+                <span className="mix-text" style={{ width: `${(liveText / mixTotal) * 100}%` }} />
+                <span className="mix-tool" style={{ width: `${(liveTool / mixTotal) * 100}%` }} />
+              </div>
+            ) : null}
+          </div>
+          <p className="muted live-submeta">
+            {running} in flight · {fmt1(liveTotalRate)} tok/s total · estimates from streamed text, exact counts on completion
+          </p>
+        </>
+      ) : null}
       {items.length === 0 ? (
         <p className="empty">Waiting for requests through the proxy…</p>
       ) : (
         <>
           <ul className="live-list">
             {items.map((i) => {
-              const estOut = i.chars / 4;
+              const estOut = i.estOutTokens ?? i.chars / 4;
               const genElapsedMs = i.ttftMs !== null ? now - i.ts - i.ttftMs : 0;
               const estRate = genElapsedMs > 500 && estOut > 0 ? (estOut * 1000) / genElapsedMs : 0;
+              const recentRate = i.estRateRecent ?? estRate;
+              const inLabel = i.promptTokens != null
+                ? fmt(i.promptTokens)
+                : i.estPromptTokens != null ? `~${fmtCompact(i.estPromptTokens)}` : "—";
+              const approx = (n: number | null | undefined) =>
+                n != null && n >= 1 ? `~${fmt(n)}` : "—";
+              const splitMark = i.splitEstimated ? "~" : "";
+              const splitNum = (n: number | null | undefined) =>
+                n == null ? "—" : `${splitMark}${fmt(n)}`;
+              const hasSplit = i.reasoningTokens != null || i.textTokens != null || i.toolTokens != null;
+              const bytesLabel = i.requestBytes != null || i.responseBytes != null
+                ? ` · ↓${fmtCompact(i.responseBytes ?? 0)}B received · ↑${fmtCompact(i.requestBytes ?? 0)}B sent`
+                : "";
               return (
                 <Fragment key={i.id}>
-                <li className="live-row">
+                <li className={i.state === "running" ? "live-row live-running" : "live-row"}>
                   <span className={i.state === "running" ? "pulse-dot" : "done-dot"} aria-hidden="true" />
                   <span className="live-model" title={i.model ?? i.path}>{i.model ?? i.path}</span>
                   <span className="badge">{i.keyLabel}</span>
                   {i.stream ? <span className="badge">stream</span> : null}
                   {i.state === "running" ? (
-                    <span className="live-meta num">
-                      {fmt1((now - i.ts) / 1000)}s
-                      {i.ttftMs !== null ? ` · first token ${fmtMs(i.ttftMs)}` : " · waiting for first token"}
-                      {i.promptTokens != null
-                        ? ` · ${fmt(i.promptTokens)} in`
-                        : i.estPromptTokens != null ? ` · ~${fmtCompact(i.estPromptTokens)} in` : ""}
-                      {estOut >= 1 ? ` · ~${fmt(estOut)} out` : ""}
-                      {estRate > 0 ? ` · ~${fmt1(estRate)} tok/s` : ""}
-                      {i.chunks > 0 ? ` · ${fmt(i.chunks)} chunks` : ""}
-                    </span>
+                    <>
+                      <div className="live-metrics">
+                        <div className="live-metric">
+                          <span>Input</span>
+                          <strong>{inLabel}</strong>
+                        </div>
+                        <div className="live-metric">
+                          <span>Thinking</span>
+                          <strong>{approx(i.estThinkingTokens)}</strong>
+                        </div>
+                        <div className="live-metric">
+                          <span>Output</span>
+                          <strong>{approx(i.estTextTokens ?? (i.estThinkingTokens == null ? estOut : null))}</strong>
+                        </div>
+                        <div className="live-metric">
+                          <span>Tools</span>
+                          <strong>{approx(i.estToolTokens)}</strong>
+                        </div>
+                        <div className="live-metric">
+                          <span>Current speed</span>
+                          <strong>{recentRate > 0 ? `~${fmt1(recentRate)} tok/s` : "—"}</strong>
+                        </div>
+                        <div className="live-metric">
+                          <span>Average speed</span>
+                          <strong>{estRate > 0 ? `~${fmt1(estRate)} tok/s` : "—"}</strong>
+                        </div>
+                      </div>
+                      <span className="live-meta num live-submeta">
+                        {fmt1((now - i.ts) / 1000)}s elapsed
+                        {i.ttftMs !== null ? ` · first token ${fmtMs(i.ttftMs)}` : " · waiting for first token"}
+                        {i.chunks > 0 ? ` · ${fmt(i.chunks)} chunks` : ""}
+                        {bytesLabel}
+                      </span>
+                    </>
                   ) : (
                     <span className="live-meta num">
                       {i.promptTokens != null && i.completionTokens != null
-                        ? `${fmt(i.promptTokens)} in · ${fmt(i.completionTokens)} out · ${fmt(i.totalTokens ?? i.promptTokens + i.completionTokens)} tok`
+                        ? hasSplit
+                          ? `${fmt(i.promptTokens)} in · ${splitNum(i.reasoningTokens)} think · ${splitNum(i.textTokens)} text · ${splitNum(i.toolTokens)} tools · ${fmt(i.completionTokens)} out · ${fmt(i.totalTokens ?? i.promptTokens + i.completionTokens)} tok`
+                          : `${fmt(i.promptTokens)} in · ${fmt(i.completionTokens)} out · ${fmt(i.totalTokens ?? i.promptTokens + i.completionTokens)} tok`
                         : i.totalTokens != null ? `${fmt(i.totalTokens)} tok` : "no usage reported"}
                       {i.completionTokens != null && i.genMs ? ` · ${fmt1((i.completionTokens * 1000) / i.genMs)} tok/s` : ""}
                       {` · ${fmtMs(i.latencyMs ?? 0)}`}
@@ -307,6 +408,19 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
                           <span className={i.status < 400 ? "ok" : "bad"}>{i.status}</span>
                         )
                       ) : null}
+                      {i.errorDetail && i.status === undefined ? (
+                        <>
+                          {` · `}
+                          <button
+                            type="button"
+                            className="status-btn bad"
+                            aria-expanded={expanded.has(i.id)}
+                            onClick={() => toggle(i.id)}
+                          >
+                            details
+                          </button>
+                        </>
+                      ) : null}
                     </span>
                   )}
                 </li>
@@ -321,9 +435,10 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
           </ul>
           {running > 0 ? (
             <p className="muted chart-note">
-              During streaming: output and tok/s are estimates from received text (incl. reasoning/tool calls,
-              ~4 chars/token); input is exact when the stream reports it, otherwise estimated from request size.
-              All are replaced by exact counts on completion.
+              During streaming: thinking, output, tools, and tok/s are estimates from streamed text
+              (~4 chars/token); input is exact when the stream reports it, otherwise estimated from request size.
+              Exact counts replace them on completion; the thinking/tools split stays estimated unless the
+              provider reports reasoning tokens.
             </p>
           ) : null}
         </>
@@ -381,7 +496,7 @@ export default function Page() {
 
   useEffect(() => {
     if (!token) return;
-    const id = setInterval(() => { if (tokenRef.current) void load(tokenRef.current, days); }, 15_000);
+    const id = setInterval(() => { if (tokenRef.current) void load(tokenRef.current, days); }, 5_000);
     return () => clearInterval(id);
   }, [token, days, load]);
 
@@ -421,6 +536,7 @@ export default function Page() {
           keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
           stream: Boolean(ev.stream), state: "running" as const, ttftMs: null, chunks: 0, chars: 0,
           estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
+          requestBytes: (ev.requestBytes as number | null) ?? null,
         }, ...prev].slice(0, 8));
       } else if (ev.type === "progress") {
         setLiveItems((prev) => {
@@ -430,6 +546,17 @@ export default function Page() {
             chars: Number(ev.chars ?? 0),
             promptTokens: (ev.promptTokens as number | null) ?? null,
             estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
+            completionTokens: (ev.completionTokens as number | null) ?? null,
+            requestBytes: (ev.requestBytes as number | null) ?? null,
+            responseBytes: (ev.responseBytes as number | null) ?? null,
+            estOutTokens: (ev.estOutTokens as number | null) ?? null,
+            estRateRecent: (ev.estRateRecent as number | null) ?? null,
+            estThinkingTokens: (ev.estThinkingTokens as number | null) ?? null,
+            estTextTokens: (ev.estTextTokens as number | null) ?? null,
+            estToolTokens: (ev.estToolTokens as number | null) ?? null,
+            estThinkingRate: (ev.estThinkingRate as number | null) ?? null,
+            estTextRate: (ev.estTextRate as number | null) ?? null,
+            estToolRate: (ev.estToolRate as number | null) ?? null,
           };
           const idx = prev.findIndex((i) => i.id === id);
           if (idx === -1) {
@@ -450,6 +577,17 @@ export default function Page() {
                 chars: patch.chars || i.chars,
                 promptTokens: patch.promptTokens ?? i.promptTokens ?? null,
                 estPromptTokens: patch.estPromptTokens ?? i.estPromptTokens ?? null,
+                completionTokens: patch.completionTokens ?? i.completionTokens ?? null,
+                requestBytes: patch.requestBytes ?? i.requestBytes ?? null,
+                responseBytes: patch.responseBytes ?? i.responseBytes ?? null,
+                estOutTokens: patch.estOutTokens ?? i.estOutTokens ?? null,
+                estRateRecent: patch.estRateRecent ?? i.estRateRecent ?? null,
+                estThinkingTokens: patch.estThinkingTokens ?? i.estThinkingTokens ?? null,
+                estTextTokens: patch.estTextTokens ?? i.estTextTokens ?? null,
+                estToolTokens: patch.estToolTokens ?? i.estToolTokens ?? null,
+                estThinkingRate: patch.estThinkingRate ?? i.estThinkingRate ?? null,
+                estTextRate: patch.estTextRate ?? i.estTextRate ?? null,
+                estToolRate: patch.estToolRate ?? i.estToolRate ?? null,
               }
             : i);
         });
@@ -463,6 +601,12 @@ export default function Page() {
           latencyMs: Number(ev.latencyMs ?? 0), genMs: (ev.genMs as number | null) ?? null,
           ttftMs: (ev.ttftMs as number | null) ?? null,
           errorDetail: (ev.errorDetail as string | null) ?? null,
+          requestBytes: (ev.requestBytes as number | null) ?? null,
+          responseBytes: (ev.responseBytes as number | null) ?? null,
+          reasoningTokens: (ev.reasoningTokens as number | null) ?? null,
+          textTokens: (ev.textTokens as number | null) ?? null,
+          toolTokens: (ev.toolTokens as number | null) ?? null,
+          splitEstimated: Number(ev.splitEstimated ?? 0),
         };
         setLiveItems((prev) => prev.some((i) => i.id === id)
           ? prev.map((i) => (i.id === id ? { ...i, ...done, model: done.model ?? i.model, ttftMs: done.ttftMs ?? i.ttftMs } : i))
@@ -529,12 +673,28 @@ export default function Page() {
   }
 
   const s = data?.summary;
-  const fallbackItems: LiveItem[] = (data?.recent ?? []).slice(0, 8).map((r, i) => ({
-    id: `db-${r.ts}-${i}`, ts: r.ts, model: r.model, keyLabel: r.key_label, path: r.path,
-    stream: r.stream === 1, state: "done", ttftMs: r.ttft_ms, chunks: 0, chars: 0,
-    status: r.status, promptTokens: r.prompt_tokens, completionTokens: r.completion_tokens,
-    totalTokens: r.total_tokens, latencyMs: r.latency_ms, genMs: r.gen_ms, errorDetail: r.error_detail,
-  }));
+  const fallbackItems: LiveItem[] = (data?.recent ?? []).slice(0, 8).map((r, i) => {
+    const freshRunning = r.status === 0 && now - r.ts < 600_000;
+    return {
+      id: `db-${r.ts}-${i}`, ts: r.ts, model: r.model, keyLabel: r.key_label, path: r.path,
+      stream: r.stream === 1, state: freshRunning ? "running" as const : "done" as const,
+      ttftMs: r.ttft_ms, chunks: 0, chars: 0,
+      status: r.status === 0 ? undefined : r.status,
+      promptTokens: r.prompt_tokens, completionTokens: r.completion_tokens,
+      totalTokens: r.total_tokens,
+      latencyMs: r.status === 0 ? undefined : r.latency_ms,
+      genMs: r.gen_ms,
+      errorDetail: r.error_detail ?? (r.status === 0 && !freshRunning ? "No completion recorded — client may have disconnected." : null),
+      reasoningTokens: r.reasoning_tokens,
+      textTokens: r.text_tokens,
+      toolTokens: r.tool_tokens,
+      splitEstimated: r.split_estimated,
+    };
+  });
+  const runningFallback = fallbackItems.filter((i) => i.state === "running");
+  const displayItems: LiveItem[] = runningFallback.length > 0
+    ? [...runningFallback, ...liveItems.filter((li) => !runningFallback.some((f) => f.ts === li.ts))]
+    : liveItems.length > 0 ? liveItems : fallbackItems;
 
   return (
     <main className="wrap">
@@ -545,7 +705,7 @@ export default function Page() {
           <h1 className="page-title">Usage</h1>
           <p className="muted page-sub">
             <span className="live-dot" aria-hidden="true" />
-            {updatedAt ? `Updated ${updatedAt.toLocaleTimeString()} · refreshes every 15s` : "Loading…"}
+            {updatedAt ? `Updated ${updatedAt.toLocaleTimeString()} · refreshes every 5s` : "Loading…"}
             {s && s.missing_usage > 0 ? ` · ${fmt(s.missing_usage)} requests without reported usage` : ""}
           </p>
         </div>
@@ -572,7 +732,7 @@ export default function Page() {
             <Stat
               label="Total tokens"
               value={fmt(s.total_tokens)}
-              sub={`${fmt(s.prompt_tokens)} in · ${fmt(s.completion_tokens)} out`}
+              sub={`${fmt(s.prompt_tokens)} in · ${fmt(s.completion_tokens)} out · ${fmt(s.reasoning_tokens)} thinking · ${fmt(s.tool_tokens)} tools`}
               foot={
                 s.total_tokens > 0 ? (
                   <div className="split" role="img" aria-label={`${fmt(s.prompt_tokens)} input tokens, ${fmt(s.completion_tokens)} output tokens`}>
@@ -591,7 +751,7 @@ export default function Page() {
             <Stat label="Avg first token" value={s.avg_ttft_ms > 0 ? fmtMs(s.avg_ttft_ms) : "—"} sub={`avg total latency ${fmtMs(s.avg_latency_ms)}`} />
           </section>
 
-          <LivePanel items={liveItems.length > 0 ? liveItems : fallbackItems} status={liveStatus} now={now} />
+          <LivePanel items={displayItems} status={liveStatus} now={now} />
 
           {s.requests === 0 ? <Onboarding /> : null}
 
@@ -607,8 +767,8 @@ export default function Page() {
               <div className="top-actions">
                 {chartMode === "buckets" ? (
                   <div className="chart-legend">
-                    <span><span className="legend-dot" style={{ background: "#3291ff" }} />Input</span>
-                    <span><span className="legend-dot" style={{ background: "#ededed" }} />Output</span>
+                    <span><span className="legend-dot" style={{ background: "#8fce00" }} />Input</span>
+                    <span><span className="legend-dot" style={{ background: "#c9d1c2" }} />Output</span>
                     <span className="muted">{fmt(s.prompt_tokens)} in · {fmt(s.completion_tokens)} out</span>
                   </div>
                 ) : null}
@@ -643,7 +803,7 @@ export default function Page() {
               <div className="table-scroll">
                 <table>
                   <thead>
-                    <tr><th>Time</th><th>Model</th><th>Key</th><th>In</th><th>Out</th><th>Total</th><th>TTFT</th><th>Tok/s</th><th>Latency</th><th>Status</th></tr>
+                    <tr><th>Time</th><th>Model</th><th>Key</th><th>In</th><th>Think</th><th>Text</th><th>Tools</th><th>Out</th><th>Total</th><th>TTFT</th><th>Tok/s</th><th>Latency</th><th>Status</th></tr>
                   </thead>
                   <tbody>
                     {data.recent.map((r, i) => {
@@ -656,13 +816,20 @@ export default function Page() {
                             <td>{r.model ?? "—"}</td>
                             <td>{r.key_label}</td>
                             <td className="num">{dash(r.prompt_tokens)}</td>
+                            <td className="num">{r.reasoning_tokens == null ? "—" : `${r.split_estimated ? "~" : ""}${fmt(r.reasoning_tokens)}`}</td>
+                            <td className="num">{r.text_tokens == null ? "—" : `${r.split_estimated ? "~" : ""}${fmt(r.text_tokens)}`}</td>
+                            <td className="num">{r.tool_tokens == null ? "—" : `${r.split_estimated ? "~" : ""}${fmt(r.tool_tokens)}`}</td>
                             <td className="num">{dash(r.completion_tokens)}</td>
                             <td className="num">{dash(r.total_tokens)}</td>
                             <td className="num">{r.ttft_ms === null ? "—" : fmtMs(r.ttft_ms)}</td>
                             <td className="num">{r.completion_tokens !== null && r.gen_ms ? fmt1((r.completion_tokens * 1000) / r.gen_ms) : "—"}</td>
                             <td className="num">{fmtMs(r.latency_ms)}</td>
                             <td>
-                              {r.error_detail ? (
+                              {r.status === 0 ? (
+                                <span className={now - r.ts < 600_000 ? "ok" : "bad"}>
+                                  {now - r.ts < 600_000 ? "running" : "abandoned"}
+                                </span>
+                              ) : r.error_detail ? (
                                 <button
                                   type="button"
                                   className={`status-btn ${r.status < 400 ? "ok" : "bad"}`}
@@ -678,7 +845,7 @@ export default function Page() {
                           </tr>
                           {r.error_detail && isOpen ? (
                             <tr className="error-row">
-                              <td colSpan={10}>
+                              <td colSpan={13}>
                                 <div className="error-detail">{r.error_detail}</div>
                               </td>
                             </tr>
