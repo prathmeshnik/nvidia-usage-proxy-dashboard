@@ -212,8 +212,10 @@ npm run dev        # http://localhost:3000 — enter your DASHBOARD_TOKEN
 ```bash
 cd web
 NEXT_PUBLIC_API_URL=https://<your-worker> npm run build
-npx wrangler pages deploy out --project-name nvidia-usage-dashboard
+npx wrangler pages deploy out --project-name nvidia-usage-dashboard --branch production
 ```
+
+Always pass `--branch production` (or run `npm run deploy`) — direct uploads default to the current git branch, and any branch other than the Pages project's production branch (`production`) becomes a preview deployment instead of updating the main `nvidia-usage-dashboard.pages.dev` site.
 
 (Follow the prompt the first time to create the Pages project. Or connect this
 repo in the Cloudflare dashboard → Pages, with build command `npm run build`,

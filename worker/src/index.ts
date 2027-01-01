@@ -327,15 +327,6 @@ const CUSTOM_BUCKETS = [
   3_600_000, 7_200_000, 10_800_000, 21_600_000, 43_200_000, 86_400_000,
 ];
 
-function bucketLabel(ts: number, bucketMs: number): string {
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  if (bucketMs >= 86_400_000) return d.toISOString().slice(0, 10);
-  const date = d.toISOString().slice(0, 10);
-  const hm = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-  return bucketMs < 60_000 ? `${date} ${hm}:${pad(d.getUTCSeconds())}` : `${date} ${hm}`;
-}
-
 async function dashboard(req: Request, env: Env): Promise<Response> {
   if (!(await adminToken(req, env))) {
     return json({ error: "unauthorized" }, 401);
@@ -346,6 +337,10 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
   let end = now;
   let bucketMs: number;
   let rangeKey: string;
+  // Client sends its offset in minutes east of UTC so buckets start on local
+  // clock boundaries (e.g. midnight IST, not midnight UTC).
+  const rawOffset = Number(params.get("tzOffset") ?? "0");
+  const tzOffsetMs = Math.max(-840, Math.min(840, Number.isFinite(rawOffset) ? Math.round(rawOffset) : 0)) * 60_000;
 
   const rawFrom = params.get("from");
   const rawTo = params.get("to");
@@ -372,9 +367,9 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
     bucketMs = spec.bucketMs;
   }
 
-  // Exclude model discovery noise and stale rows whose stream never finalized.
-  const staleBefore = now - 600_000;
-  const where = "ts >= ? AND ts <= ? AND path NOT LIKE '/v1/models%' AND (status <> 0 OR ts >= ?)";
+  // Exclude model discovery noise. Stale status-0 rows stay visible as
+  // abandoned requests instead of making a time range look empty.
+  const where = "ts >= ? AND ts <= ? AND path NOT LIKE '/v1/models%'";
 
   const [summary, timeseries, byModel, byKey, recent] = await Promise.all([
     env.DB.prepare(
@@ -390,36 +385,44 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
               COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS errors,
               COALESCE(SUM(CASE WHEN status <> 0 AND total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS missing_usage
        FROM logs WHERE ${where}`,
-    ).bind(start, end, staleBefore).first(),
+    ).bind(start, end).first(),
     env.DB.prepare(
-      `SELECT CAST(ts / ? AS INTEGER) * ? AS bucket_ts,
+      `SELECT CAST((ts + ?) / ? AS INTEGER) * ? - ? AS bucket_ts,
               COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens,
               COALESCE(SUM(prompt_tokens), 0) AS in_tokens,
               COALESCE(SUM(completion_tokens), 0) AS out_tokens
        FROM logs WHERE ${where} GROUP BY bucket_ts ORDER BY bucket_ts`,
-    ).bind(bucketMs, bucketMs, start, end, staleBefore).all<{
+    ).bind(tzOffsetMs, bucketMs, bucketMs, tzOffsetMs, start, end).all<{
       bucket_ts: number; requests: number; tokens: number; in_tokens: number; out_tokens: number;
     }>(),
     env.DB.prepare(
       `SELECT COALESCE(model, 'unknown') AS model, COUNT(*) AS requests,
-              COALESCE(SUM(total_tokens), 0) AS tokens
-       FROM logs WHERE ${where} GROUP BY model ORDER BY tokens DESC LIMIT 10`,
-    ).bind(start, end, staleBefore).all(),
+              COALESCE(SUM(total_tokens), 0) AS tokens,
+              COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+              COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+              COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+              COALESCE(SUM(tool_tokens), 0) AS tool_tokens,
+              COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS errors,
+              COALESCE(AVG(ttft_ms), 0) AS avg_ttft_ms,
+              COALESCE(AVG(CASE WHEN gen_ms > 0 THEN completion_tokens * 1000.0 / gen_ms END), 0) AS avg_tps,
+              MAX(ts) AS last_ts
+       FROM logs WHERE ${where} GROUP BY model ORDER BY tokens DESC, requests DESC LIMIT 500`,
+    ).bind(start, end).all(),
     env.DB.prepare(
       `SELECT key_label, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens
        FROM logs WHERE ${where} GROUP BY key_label ORDER BY tokens DESC`,
-    ).bind(start, end, staleBefore).all(),
+    ).bind(start, end).all(),
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
               status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
               reasoning_tokens, text_tokens, tool_tokens, split_estimated
-       FROM logs WHERE ${where} AND status <> 0 ORDER BY ts DESC LIMIT 200`,
-    ).bind(start, end, staleBefore).all(),
+       FROM logs WHERE ${where} ORDER BY ts DESC LIMIT 200`,
+    ).bind(start, end).all(),
   ]);
 
   // Zero-fill missing buckets so the chart always has a continuous axis.
   const byBucket = new Map(timeseries.results.map((r) => [r.bucket_ts, r]));
-  const endBucket = Math.floor(end / bucketMs) * bucketMs;
+  const endBucket = Math.floor((end + tzOffsetMs) / bucketMs) * bucketMs - tzOffsetMs;
   let startBucket: number;
   if (rangeKey === "all") {
     const first = timeseries.results[0]?.bucket_ts ?? endBucket;
@@ -428,12 +431,12 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
     const bucketCount = Math.max(1, Math.ceil((end - start) / bucketMs));
     startBucket = endBucket - (bucketCount - 1) * bucketMs;
   }
-  const filledSeries: { day: string; requests: number; tokens: number; in_tokens: number; out_tokens: number }[] = [];
+  const filledSeries: { ts: number; requests: number; tokens: number; in_tokens: number; out_tokens: number }[] = [];
   if (timeseries.results.length > 0) {
     for (let b = startBucket; b <= endBucket; b += bucketMs) {
       const row = byBucket.get(b);
       filledSeries.push({
-        day: bucketLabel(b, bucketMs),
+        ts: b,
         requests: row?.requests ?? 0,
         tokens: row?.tokens ?? 0,
         in_tokens: row?.in_tokens ?? 0,
@@ -658,7 +661,16 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     const samples: { ts: number; think: number; text: number; tool: number }[] = [];
     let lastPush = 0;
     let buffer = "";
+    let sawFinishReason = false;
+    let sawToolCalls = false;
+    let sawDoneSentinel = false;
     const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    // OpenAI-compatible clients abort the turn when an SSE stream closes
+    // without a finish_reason. Upstreams occasionally end after `[DONE]` (or
+    // just close) missing it, so the OpenAI chat stream is line-buffered to
+    // inject a terminal chunk before `[DONE]` when that happens.
+    const isOpenAiChat = url.pathname.replace(/\/$/, "").endsWith("/chat/completions");
     const handleLine = (line: string) => {
       if (!line.startsWith("data:")) return;
       try {
@@ -666,6 +678,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
           usage?: Usage; model?: string; type?: string;
           message?: { usage?: Usage; model?: string };
           choices?: {
+            finish_reason?: string | null;
             delta?: {
               content?: unknown; reasoning_content?: unknown; reasoning?: unknown;
               tool_calls?: { function?: { arguments?: unknown } }[];
@@ -682,6 +695,11 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
           reasoningExact = usageReasoningTokens(data.usage) ?? reasoningExact;
         }
         if (data.model) model = data.model;
+        if (isOpenAiChat) {
+          const choice = data.choices?.[0];
+          if (choice?.finish_reason) sawFinishReason = true;
+          if (choice?.delta?.tool_calls?.length) sawToolCalls = true;
+        }
         // Progress signal only — exact tokens arrive in the final usage chunk.
         // Count visible text, reasoning, and tool-call arguments separately so
         // live stats can show a per-kind split.
@@ -708,14 +726,45 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       } catch { /* keepalive / partial */ }
     };
     let finalized = false;
-    const processChunk = (chunk: Uint8Array) => {
+    const canSynthesizeFinish = () => isOpenAiChat && upstream.status < 400 && !streamError;
+    const emitFinish = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      const synthetic = {
+        id: `chatcmpl-${reqId}`,
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: model ?? "unknown",
+        choices: [{ index: 0, delta: {}, finish_reason: sawToolCalls ? "tool_calls" : "stop" }],
+      };
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(synthetic)}\n\n`));
+      sawFinishReason = true;
+    };
+    const emitLine = (line: string, controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (isOpenAiChat && line.startsWith("data:") && line.slice(5).trim() === "[DONE]") {
+        if (!sawDoneSentinel) {
+          if (canSynthesizeFinish() && !sawFinishReason) emitFinish(controller);
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          sawDoneSentinel = true;
+        }
+        return;
+      }
+      if (line.startsWith("data:")) handleLine(line);
+      controller.enqueue(encoder.encode(`${line}\n`));
+    };
+    const emitText = (text: string, controller: ReadableStreamDefaultController<Uint8Array>) => {
+      buffer += text;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        let line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        emitLine(line, controller);
+      }
+    };
+    const processChunk = (chunk: Uint8Array, controller: ReadableStreamDefaultController<Uint8Array>) => {
       if (ttftMs === null) ttftMs = Date.now() - start;
       chunks++;
       responseBytes += chunk.byteLength;
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      lines.forEach(handleLine);
+      emitText(decoder.decode(chunk, { stream: true }), controller);
       const now = Date.now();
       if (now - lastPush > 250) {
         lastPush = now;
@@ -744,8 +793,6 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     const finalize = (statusOverride?: number, errorOverride?: string | null) => {
       if (finalized) return;
       finalized = true;
-      buffer += decoder.decode();
-      if (buffer) buffer.split("\n").forEach(handleLine);
       const latencyMs = Date.now() - start;
       const promptTokens = usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? estPromptTokens;
       const exactCompletion = usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null;
@@ -778,13 +825,24 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         try {
           const { done, value } = await reader.read();
           if (done) {
+            const tail = decoder.decode();
+            if (tail) emitText(tail, controller);
+            if (buffer) {
+              const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+              buffer = "";
+              emitLine(line, controller);
+            }
+            if (canSynthesizeFinish() && !sawFinishReason) emitFinish(controller);
+            if (canSynthesizeFinish() && !sawDoneSentinel) {
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              sawDoneSentinel = true;
+            }
             finalize();
             controller.close();
             return;
           }
           if (value && value.byteLength > 0) {
-            processChunk(value);
-            controller.enqueue(value);
+            processChunk(value, controller);
           }
         } catch (e) {
           finalize(502, cleanErrorDetail(502, `upstream stream failed: ${e instanceof Error ? e.message : String(e)}`));

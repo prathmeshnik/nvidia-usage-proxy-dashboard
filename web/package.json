@@ -4,7 +4,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "deploy": "next build && npx wrangler pages deploy out --project-name nvidia-usage-dashboard --branch production"
   },
   "dependencies": {
     "next": "^16.5.3",

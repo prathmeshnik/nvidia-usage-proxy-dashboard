@@ -197,15 +197,13 @@ function smoothPath(pts: Pt[], minY: number, maxY: number): string {
   return d;
 }
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-function tickLabel(day: string): string {
-  const [datePart, timePart] = day.split(" ");
-  const parts = datePart.split("-");
-  if (parts.length < 3) return day;
-  const month = MONTHS[Number(parts[1]) - 1] ?? parts[1];
-  const date = `${month} ${Number(parts[2])}`;
-  return timePart ? `${date}, ${timePart}` : date;
+/** Formats a bucket timestamp in the viewer's browser timezone. */
+function chartLabel(ts: number, bucketMs: number, tooltip = false): string {
+  const opts: Intl.DateTimeFormatOptions = bucketMs >= 86_400_000
+    ? { month: "short", day: "numeric" }
+    : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  if (tooltip && bucketMs < 60_000) opts.second = "2-digit";
+  return new Date(ts).toLocaleString("en-US", opts);
 }
 
 function niceMax(v: number): number {
@@ -216,7 +214,8 @@ function niceMax(v: number): number {
   return nice * exp;
 }
 
-function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mode: "cumulative" | "buckets" }) {
+function TokenChart({ series, mode, bucketMs }: { series: DashboardData["timeseries"]; mode: "cumulative" | "buckets"; bucketMs: number }) {
+  const [hover, setHover] = useState<number | null>(null);
   const W = 780, H = 300, padL = 56, padR = 20, padT = 16, padB = 36;
   const iw = W - padL - padR, ih = H - padT - padB;
   const baseline = padT + ih;
@@ -248,14 +247,20 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
   }
   const barW = Math.max(2, Math.min(10, slot * 0.28));
   const groupGap = 2;
-  const tip = (d: DashboardData["timeseries"][number], i: number) =>
-    cumulativeMode
-      ? `${tickLabel(d.day)}: ${fmt(d.tokens ?? (d.in_tokens ?? 0) + (d.out_tokens ?? 0))} tokens in bucket · ${fmt(cumulative[i])} cumulative · ${fmt(d.requests)} requests`
-      : `${tickLabel(d.day)}: ${fmt(d.in_tokens ?? 0)} in · ${fmt(d.out_tokens ?? 0)} out · ${fmt(d.requests)} requests`;
+  const active = hover !== null && hover < n ? hover : null;
+  const hoverD = active !== null ? series[active] : null;
+  const hoverIn = hoverD ? hoverD.in_tokens ?? 0 : 0;
+  const hoverOut = hoverD ? hoverD.out_tokens ?? 0 : 0;
+  const hoverTotal = hoverD ? hoverD.tokens ?? hoverIn + hoverOut : 0;
+  const hoverX = active === null ? 0 : cumulativeMode ? xLine(active) : xSlot(active);
+  const hoverY = active === null ? 0 : y(cumulativeMode ? cumulative[active] : Math.max(hoverIn, hoverOut));
+  const tipLeft = Math.min(86, Math.max(14, (hoverX / W) * 100));
+  const tipTop = Math.max(26, Math.min(82, (hoverY / H) * 100));
 
   return (
+    <div className="chart-wrap">
     <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} role="img"
-      aria-label={`Token usage over time: ${series.map((d) => `${d.day} ${fmt(d.in_tokens ?? 0)} in, ${fmt(d.out_tokens ?? 0)} out`).join("; ")}`}>
+      aria-label={`Token usage over time: ${series.map((d) => `${chartLabel(d.ts, bucketMs)} ${fmt(d.in_tokens ?? 0)} in, ${fmt(d.out_tokens ?? 0)} out`).join("; ")}`}>
       <defs>
         <linearGradient id="cumFill" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="#9be52b" stopOpacity="0.22" />
@@ -276,7 +281,12 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
         <>
           {area ? <path d={area} className="area-cum" /> : null}
           {n > 1 ? <path d={smoothPath(cumPts, padT, baseline)} className="line-cum" /> : null}
-          {n > 0 && cumulative[n - 1] > 0 ? (
+          {active !== null ? (
+            <>
+              <circle cx={hoverX} cy={y(cumulative[active])} r={7} className="dot-cum-halo" />
+              <circle cx={hoverX} cy={y(cumulative[active])} r={4} className="dot-cum" />
+            </>
+          ) : n > 0 && cumulative[n - 1] > 0 ? (
             <>
               <circle cx={xLine(n - 1)} cy={y(cumulative[n - 1])} r={8} className="dot-cum-halo" />
               <circle cx={xLine(n - 1)} cy={y(cumulative[n - 1])} r={4} className="dot-cum" />
@@ -290,10 +300,13 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
         const showLabel = labelIdx.has(i);
         if (cumulativeMode) {
           return (
-            <g key={`${d.day}-${i}`} className="chart-slot">
-              <rect x={padL + i * slot} y={padT} width={slot} height={ih} className="chart-hit">
-                <title>{tip(d, i)}</title>
-              </rect>
+            <g key={`${d.ts}-${i}`} className={`chart-slot${active === i ? " active" : ""}`}>
+              <rect
+                x={padL + i * slot} y={padT} width={slot} height={ih} className="chart-hit"
+                onPointerEnter={() => setHover(i)}
+                onPointerMove={() => setHover(i)}
+                onPointerLeave={() => setHover((h) => (h === i ? null : h))}
+              />
               {showLabel ? (
                 <text
                   x={xLine(i)}
@@ -301,7 +314,7 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
                   textAnchor={i === 0 ? "start" : i === n - 1 ? "end" : "middle"}
                   className="axis-label"
                 >
-                  {tickLabel(d.day)}
+                  {chartLabel(d.ts, bucketMs)}
                 </text>
               ) : null}
             </g>
@@ -314,10 +327,13 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
         const inX = center - groupW / 2;
         const outX = inX + barW + groupGap;
         return (
-          <g key={`${d.day}-${i}`} className="chart-slot">
-            <rect x={padL + i * slot} y={padT} width={slot} height={ih} className="chart-hit">
-              <title>{tip(d, i)}</title>
-            </rect>
+          <g key={`${d.ts}-${i}`} className={`chart-slot${active === i ? " active" : ""}`}>
+            <rect
+              x={padL + i * slot} y={padT} width={slot} height={ih} className="chart-hit"
+              onPointerEnter={() => setHover(i)}
+              onPointerMove={() => setHover(i)}
+              onPointerLeave={() => setHover((h) => (h === i ? null : h))}
+            />
             {inH > 0 ? (
               <rect x={inX} y={baseline - inH} width={barW} height={inH} rx={Math.min(2, barW / 2)} className="bar-in" />
             ) : null}
@@ -331,13 +347,29 @@ function TokenChart({ series, mode }: { series: DashboardData["timeseries"]; mod
                 textAnchor={i === 0 ? "start" : i === n - 1 ? "end" : "middle"}
                 className="axis-label"
               >
-                {tickLabel(d.day)}
+                {chartLabel(d.ts, bucketMs)}
               </text>
             ) : null}
           </g>
         );
       })}
+      {active !== null && hoverD ? (
+        <line x1={hoverX} x2={hoverX} y1={padT} y2={baseline} className="hover-guide" />
+      ) : null}
     </svg>
+    {active !== null && hoverD ? (
+      <div className="chart-tip" style={{ left: `${tipLeft}%`, top: `${tipTop}%` }} role="status">
+        <div className="chart-tip-label">{chartLabel(hoverD.ts, bucketMs, true)}</div>
+        <div className="chart-tip-row"><span>Tokens</span><strong>{fmt(hoverTotal)}</strong></div>
+        <div className="chart-tip-row"><span>Input</span><strong>{fmt(hoverIn)}</strong></div>
+        <div className="chart-tip-row"><span>Output</span><strong>{fmt(hoverOut)}</strong></div>
+        {cumulativeMode ? (
+          <div className="chart-tip-row"><span>Cumulative</span><strong>{fmt(cumulative[active])}</strong></div>
+        ) : null}
+        <div className="chart-tip-row"><span>Requests</span><strong>{fmt(hoverD.requests)}</strong></div>
+      </div>
+    ) : null}
+    </div>
   );
 }
 
@@ -1095,7 +1127,7 @@ export default function Page() {
               </div>
             </div>
             {data && data.timeseries.length > 0 ? (
-              <TokenChart series={data.timeseries} mode={chartMode} />
+              <TokenChart series={data.timeseries} mode={chartMode} bucketMs={data.bucketMs ?? 60_000} />
             ) : (
               <p className="empty">No requests in this range yet. Point a client at the proxy and they will show up here.</p>
             )}

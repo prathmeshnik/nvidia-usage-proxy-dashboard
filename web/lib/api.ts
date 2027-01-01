@@ -13,7 +13,7 @@ export interface Summary {
 }
 
 export interface DayPoint {
-  day: string;
+  ts: number;
   requests: number;
   tokens: number;
   in_tokens?: number;
@@ -25,6 +25,14 @@ export interface BreakdownRow {
   key_label?: string;
   requests: number;
   tokens: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  reasoning_tokens?: number;
+  tool_tokens?: number;
+  errors?: number;
+  avg_ttft_ms?: number;
+  avg_tps?: number;
+  last_ts?: number;
 }
 
 export interface LogRow {
@@ -136,6 +144,7 @@ export async function fetchDashboard(
   toMs?: number,
 ): Promise<DashboardData> {
   const params = new URLSearchParams();
+  params.set("tzOffset", String(-new Date().getTimezoneOffset()));
   if (range === "custom" && fromMs !== undefined && toMs !== undefined) {
     params.set("from", String(fromMs));
     params.set("to", String(toMs));
