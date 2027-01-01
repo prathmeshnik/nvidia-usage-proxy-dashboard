@@ -11,16 +11,19 @@ interface Env {
   LIVE_FEED: DurableObjectNamespace<LiveFeed>;
 }
 
-interface SpeedPoint { t: number; v: number }
+interface SpeedPoint { t: number; v: number; tool: number }
+interface ToolUsePoint { t: number; name: string }
 
 /** Broadcasts proxy activity to connected dashboards. Hibernated when idle. */
 export class LiveFeed extends DurableObject {
-  private rates = new Map<string, { v: number; at: number }>();
+  private rates = new Map<string, { v: number; tool: number; tools: number; at: number }>();
   private history: SpeedPoint[] = [];
+  private toolUses: ToolUsePoint[] = [];
   private lastSample = 0;
 
   private dropStale(now: number): void {
     while (this.history.length && now - this.history[0].t > 60_000) this.history.shift();
+    while (this.toolUses.length && now - this.toolUses[0].t > 60_000) this.toolUses.shift();
     for (const [id, rate] of this.rates) {
       if (now - rate.at > 20_000) this.rates.delete(id);
     }
@@ -28,21 +31,25 @@ export class LiveFeed extends DurableObject {
 
   private snapshot(now: number): string {
     this.dropStale(now);
-    return JSON.stringify({ type: "speed-history", now, points: this.history });
+    return JSON.stringify({ type: "speed-history", now, points: this.history, toolUses: this.toolUses });
   }
 
   private record(now: number, force: boolean): SpeedPoint | null {
     this.dropStale(now);
     if (!force && this.lastSample && now - this.lastSample < 200) return null;
-    let v = 0;
-    for (const rate of this.rates.values()) v += rate.v;
+    let v = 0, tool = 0;
+    for (const rate of this.rates.values()) {
+      v += rate.v;
+      tool += rate.tool;
+    }
     this.lastSample = now;
     const last = this.history[this.history.length - 1];
     if (last && last.t === now) {
       last.v = v;
+      last.tool = tool;
       return last;
     }
-    const point = { t: now, v };
+    const point = { t: now, v, tool };
     this.history.push(point);
     return point;
   }
@@ -52,17 +59,39 @@ export class LiveFeed extends DurableObject {
       const msg = await req.text();
       const now = Date.now();
       let speed: SpeedPoint | null = null;
+      const toolEvents: ToolUsePoint[] = [];
       try {
-        const event = JSON.parse(msg) as { type?: string; id?: string; estRateRecent?: unknown };
+        const event = JSON.parse(msg) as {
+          type?: string; id?: string; estRateRecent?: unknown; estToolRate?: unknown; toolNames?: unknown;
+        };
         const id = typeof event.id === "string" ? event.id : "";
-        if (event.type === "progress" && id) {
-          this.rates.set(id, { v: Math.max(0, Number(event.estRateRecent) || 0), at: now });
-        } else if (event.type === "completed" && id) {
-          this.rates.delete(id);
+        if ((event.type === "progress" || event.type === "completed") && id) {
+          const prev = this.rates.get(id);
+          const tools = Array.isArray(event.toolNames)
+            ? event.toolNames.filter((name): name is string => typeof name === "string" && name.length > 0)
+            : [];
+          const seenCount = prev?.tools ?? 0;
+          for (const name of tools.slice(seenCount)) {
+            const use = { t: now, name };
+            toolEvents.push(use);
+            this.toolUses.push(use);
+          }
+          if (event.type === "completed") {
+            this.rates.delete(id);
+          } else {
+            this.rates.set(id, {
+              v: Math.max(0, Number(event.estRateRecent) || 0),
+              tool: Math.max(0, Number(event.estToolRate) || 0),
+              tools: tools.length,
+              at: now,
+            });
+          }
         }
         speed = this.record(now, event.type !== "progress");
       } catch { /* malformed event */ }
-      const outgoing = speed ? [msg, JSON.stringify({ type: "speed", ...speed })] : [msg];
+      const outgoing = [msg];
+      for (const use of toolEvents) outgoing.push(JSON.stringify({ type: "tool", ...use }));
+      if (speed) outgoing.push(JSON.stringify({ type: "speed", ...speed }));
       for (const ws of this.ctx.getWebSockets()) {
         for (const payload of outgoing) {
           try { ws.send(payload); } catch { /* socket closing */ }
@@ -136,6 +165,7 @@ interface LogRow extends TokenSplit {
   genMs: number | null;
   stream: number;
   errorDetail: string | null;
+  sessionId?: string | null;
 }
 
 function usageReasoningTokens(usage: Usage | null | undefined): number | null {
@@ -302,13 +332,14 @@ async function log(env: Env, row: LogRow): Promise<void> {
     await env.DB.prepare(
       `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
         total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
-        reasoning_tokens, text_tokens, tool_tokens, split_estimated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
         row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
         row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
+        row.sessionId ?? null,
       )
       .run();
   } catch (e) {
@@ -324,13 +355,14 @@ async function insertStart(env: Env, row: LogRow): Promise<number | null> {
     const res = await env.DB.prepare(
       `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
         total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
-        reasoning_tokens, text_tokens, tool_tokens, split_estimated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
         row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
         row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
+        row.sessionId ?? null,
       )
       .run();
     return res.meta.last_row_id ?? null;
@@ -471,7 +503,7 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
               status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
-              reasoning_tokens, text_tokens, tool_tokens, split_estimated
+              reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id
        FROM logs WHERE ${where} ORDER BY ts DESC LIMIT 200`,
     ).bind(start, end).all(),
   ]);
@@ -626,6 +658,9 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 
   const start = Date.now();
   const reqId = crypto.randomUUID();
+  const rawSession = req.headers.get("x-opencode-session") ?? req.headers.get("x-opencode-session-id")
+    ?? req.headers.get("x-session-id") ?? req.headers.get("x-session-affinity") ?? "";
+  const sessionId = rawSession.trim().slice(0, 120) || null;
   const base = (env.NVIDIA_BASE_URL ?? "https://integrate.api.nvidia.com").replace(/\/$/, "");
 
   let bodyText: string | undefined;
@@ -655,7 +690,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   const requestBytes = bodyText ? new TextEncoder().encode(bodyText).length : 0;
   if (track) {
     pushLive(env, ctx, {
-      type: "started", id: reqId, ts: start, model, keyLabel: label,
+      type: "started", id: reqId, sessionId, ts: start, model, keyLabel: label,
       path: url.pathname, stream, estPromptTokens, requestBytes,
     });
   }
@@ -664,12 +699,18 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     ts: start, keyLabel: label, path: url.pathname, model,
     promptTokens: null, completionTokens: null, totalTokens: null,
     status: 0, latencyMs: 0, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail: null,
+    sessionId,
   }) : null;
 
   const headers = new Headers(req.headers);
   headers.delete("host");
   headers.delete("authorization");
   headers.delete("x-api-key");
+  // Let the runtime negotiate/decompress upstream responses; forwarding the
+  // client's Accept-Encoding disables automatic decompression in Workers.
+  headers.delete("accept-encoding");
+  headers.delete("connection");
+  headers.delete("transfer-encoding");
   headers.set("Authorization", `Bearer ${env.NVIDIA_API_KEY}`);
   if (bodyText !== undefined) headers.delete("content-length");
 
@@ -685,7 +726,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     const errorDetail = cleanErrorDetail(502, `upstream unreachable: ${e instanceof Error ? e.message : String(e)}`);
     if (track) {
       pushLive(env, ctx, {
-        type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+        type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
         latencyMs, ttftMs: null, genMs: null, errorDetail, requestBytes, responseBytes: 0,
       });
@@ -693,6 +734,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         ts: start, keyLabel: label, path: url.pathname, model,
         promptTokens: null, completionTokens: null, totalTokens: null,
         status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
+        sessionId,
       }));
     }
     return json({ error: { message: `upstream unreachable: ${String(e)}`, type: "api_error" } }, 502);
@@ -703,6 +745,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   const isStream = stream && upstream.body && (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
   const baseRow = (): Omit<LogRow, "promptTokens" | "completionTokens" | "totalTokens" | "ttftMs" | "genMs" | "latencyMs" | "errorDetail"> => ({
     ts: start, keyLabel: label, path: url.pathname, model, status: upstream.status, stream: stream ? 1 : 0,
+    sessionId,
   });
 
   if (isStream) {
@@ -714,6 +757,8 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     let streamError: string | null = null;
     let chunks = 0;
     const counts: SplitChars = { think: 0, text: 0, tool: 0 };
+    const toolNames: string[] = [];
+    const openAiToolCalls = new Set<number>();
     let responseBytes = 0;
     const samples: { ts: number; think: number; text: number; tool: number }[] = [];
     let lastPush = 0;
@@ -738,10 +783,11 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
             finish_reason?: string | null;
             delta?: {
               content?: unknown; reasoning_content?: unknown; reasoning?: unknown;
-              tool_calls?: { function?: { arguments?: unknown } }[];
+              tool_calls?: { index?: unknown; function?: { name?: unknown; arguments?: unknown } }[];
             };
           }[];
           delta?: { text?: unknown; thinking?: unknown; partial_json?: unknown };
+          content_block?: { type?: string; name?: unknown };
           error?: { message?: string; type?: string };
         };
         if (data.error?.message) {
@@ -764,12 +810,24 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         if (d) {
           counts.text += deltaTextLength(d.content);
           counts.think += deltaTextLength(d.reasoning_content) + deltaTextLength(d.reasoning);
-          for (const tc of d.tool_calls ?? []) counts.tool += deltaTextLength(tc.function?.arguments);
+          for (const tc of d.tool_calls ?? []) {
+            const name = tc.function?.name;
+            const idx = typeof tc.index === "number" ? tc.index : 0;
+            if (typeof name === "string" && name.trim() && !openAiToolCalls.has(idx)) {
+              openAiToolCalls.add(idx);
+              toolNames.push(name.trim().slice(0, 60));
+            }
+            counts.tool += deltaTextLength(tc.function?.arguments);
+          }
         }
         if (data.delta) {
           counts.text += deltaTextLength(data.delta.text);
           counts.think += deltaTextLength(data.delta.thinking);
           counts.tool += deltaTextLength(data.delta.partial_json);
+        }
+        if (data.type === "content_block_start" && data.content_block?.type === "tool_use"
+          && typeof data.content_block.name === "string" && data.content_block.name.trim()) {
+          toolNames.push(data.content_block.name.trim().slice(0, 60));
         }
         // Anthropic stream: input usage arrives on message_start, output on message_delta.
         if (data.type === "message_start" && data.message?.usage) {
@@ -792,7 +850,9 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         model: model ?? "unknown",
         choices: [{ index: 0, delta: {}, finish_reason: sawToolCalls ? "tool_calls" : "stop" }],
       };
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify(synthetic)}\n\n`));
+      // Leading newline terminates any partial SSE event so the synthetic
+      // chunk is never concatenated onto the previous JSON object.
+      controller.enqueue(encoder.encode(`\ndata: ${JSON.stringify(synthetic)}\n\n`));
       sawFinishReason = true;
     };
     const emitLine = (line: string, controller: ReadableStreamDefaultController<Uint8Array>) => {
@@ -835,13 +895,14 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         const estTextRate = first ? rate(estText, first.text) : 0;
         const estToolRate = first ? rate(estTool, first.tool) : 0;
         pushLive(env, ctx, {
-          type: "progress", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+          type: "progress", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
           elapsedMs: now - start, ttftMs, chunks,
           chars: counts.think + counts.text + counts.tool,
           estPromptTokens, requestBytes, responseBytes,
           estThinkingTokens: estThink, estTextTokens: estText, estToolTokens: estTool,
           estOutTokens: estThink + estText + estTool,
           estThinkingRate, estTextRate, estToolRate, estRateRecent: estThinkingRate + estTextRate + estToolRate,
+          toolNames,
           promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
           completionTokens: usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null,
         });
@@ -865,9 +926,9 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
           ? cleanErrorDetail(status, "stream ended with an error")
           : null);
       pushLive(env, ctx, {
-        type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+        type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
-        requestBytes, responseBytes, ...split,
+        requestBytes, responseBytes, toolNames, ...split,
       });
       ctx.waitUntil(finishLog(env, logId, {
         ...baseRow(),
@@ -891,7 +952,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
             }
             if (canSynthesizeFinish() && !sawFinishReason) emitFinish(controller);
             if (canSynthesizeFinish() && !sawDoneSentinel) {
-              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.enqueue(encoder.encode("\ndata: [DONE]\n\n"));
               sawDoneSentinel = true;
             }
             finalize();
@@ -937,7 +998,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         ? cleanErrorDetail(upstream.status, errorMessageOf(parsed, text))
         : null;
       pushLive(env, ctx, {
-        type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+        type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: upstream.status, promptTokens, completionTokens, totalTokens,
         latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
         requestBytes, responseBytes: new TextEncoder().encode(text).length, ...split,

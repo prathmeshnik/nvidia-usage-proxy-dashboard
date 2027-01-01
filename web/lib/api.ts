@@ -53,6 +53,7 @@ export interface LogRow {
   text_tokens: number | null;
   tool_tokens: number | null;
   split_estimated: number;
+  session_id?: string | null;
 }
 
 export interface DashboardData {

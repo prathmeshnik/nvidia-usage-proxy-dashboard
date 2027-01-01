@@ -400,6 +400,7 @@ function ModelShare({ rows }: { rows: DashboardData["byModel"] }) {
 
 interface LiveItem {
   id: string;
+  sessionId?: string | null;
   ts: number;
   model: string | null;
   keyLabel: string;
@@ -433,8 +434,11 @@ interface LiveItem {
   splitEstimated?: number;
 }
 
-function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
-  const W = 760, H = 132, padL = 44, padR = 12, padT = 12, padB = 22;
+interface SpeedHistoryPoint { t: number; v: number; tool?: number }
+interface ToolUsePoint { t: number; name: string }
+
+function LiveSpeedChart({ history, toolUses }: { history: SpeedHistoryPoint[]; toolUses: ToolUsePoint[] }) {
+  const W = 760, H = 132, padL = 44, padR = 12, padT = 18, padB = 22;
   const iw = W - padL - padR, ih = H - padT - padB, baseline = padT + ih;
   const now = Date.now();
   const start = now - 60_000;
@@ -448,11 +452,17 @@ function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
   const area = pts.length > 1
     ? `${line}L${pts[pts.length - 1].x},${baseline}L${pts[0].x},${baseline}Z`
     : null;
+  const toolPts: Pt[] = points.map((p) => ({ x: x(p.t), y: y(Math.min(p.tool ?? 0, p.v)) }));
+  const toolLine = toolPts.length > 1 ? smoothPath(toolPts, padT, baseline) : "";
+  const toolArea = toolPts.length > 1
+    ? `${toolLine}L${toolPts[toolPts.length - 1].x},${baseline}L${toolPts[0].x},${baseline}Z`
+    : null;
+  const visibleToolUses = toolUses.filter((u) => u.t >= start);
   const ticks = [0, max / 2, max];
   return (
     <div className="speed-chart">
       <div className="speed-head">
-        <span>Token speed · last 60s</span>
+        <span>Token speed · last 60s{visibleToolUses.length > 0 ? <span className="speed-tool-legend"><i aria-hidden="true" /> tool use</span> : null}</span>
         <strong className="num"><AnimatedNumber value={latest} format={(n) => `${fmt1(n)} tok/s`} /></strong>
       </div>
       <svg
@@ -471,6 +481,17 @@ function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
         ))}
         {area ? <path d={area} className="area-speed" /> : null}
         {line ? <path d={line} className="line-speed" /> : null}
+        {toolArea ? <path d={toolArea} className="area-tool" /> : null}
+        {toolLine ? <path d={toolLine} className="line-tool" /> : null}
+        {visibleToolUses.map((u, i) => (
+          <g key={`${u.t}-${u.name}-${i}`} className="tool-use">
+            <line x1={x(u.t)} x2={x(u.t)} y1={padT} y2={baseline} className="tool-marker" />
+            <circle cx={x(u.t)} cy={padT} r={2.2} className="tool-dot" />
+            <text x={x(u.t)} y={padT - 5} textAnchor="middle" className="tool-label">
+              {u.name.length > 14 ? `${u.name.slice(0, 13)}…` : u.name}
+            </text>
+          </g>
+        ))}
         {pts.length > 0 ? <circle cx={pts[pts.length - 1].x} cy={pts[pts.length - 1].y} r={3.5} className="dot-speed" /> : null}
         <text x={padL} y={H - 6} className="axis-label">-60s</text>
         <text x={W - padR} y={H - 6} textAnchor="end" className="axis-label">now</text>
@@ -479,7 +500,7 @@ function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
   );
 }
 
-function LivePanel({ items, status, now, history }: { items: LiveItem[]; status: string; now: number; history: { t: number; v: number }[] }) {
+function LivePanel({ items, status, now, history, toolUses }: { items: LiveItem[]; status: string; now: number; history: SpeedHistoryPoint[]; toolUses: ToolUsePoint[] }) {
   const runningItems = items.filter((i) => i.state === "running");
   const ordered = [...items].sort((a, b) => {
     const rank = (i: LiveItem) => (i.state === "running" ? 0 : 1);
@@ -563,7 +584,7 @@ function LivePanel({ items, status, now, history }: { items: LiveItem[]; status:
           </p>
         </>
       ) : null}
-      {showSpeedChart ? <LiveSpeedChart history={history} /> : null}
+      {showSpeedChart ? <LiveSpeedChart history={history} toolUses={toolUses} /> : null}
       {ordered.length === 0 ? (
         <p className="empty">No requests in flight. Active and recently finished requests will appear here.</p>
       ) : (
@@ -731,7 +752,8 @@ export default function Page() {
   const [recentPage, setRecentPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [liveItems, setLiveItems] = useState<LiveItem[]>([]);
-  const [speedHistory, setSpeedHistory] = useState<{ t: number; v: number }[]>([]);
+  const [speedHistory, setSpeedHistory] = useState<SpeedHistoryPoint[]>([]);
+  const [toolUses, setToolUses] = useState<ToolUsePoint[]>([]);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [now, setNow] = useState(() => Date.now());
   const tokenRef = useRef<string | null>(null);
@@ -807,21 +829,44 @@ export default function Page() {
       if (ev.type === "speed-history") {
         const points = Array.isArray(ev.points)
           ? ev.points
-              .map((p) => p as { t?: unknown; v?: unknown })
-              .map((p) => ({ t: Number(p.t), v: Number(p.v) }))
+              .map((p) => p as { t?: unknown; v?: unknown; tool?: unknown })
+              .map((p) => ({
+                t: Number(p.t),
+                v: Number(p.v),
+                tool: Math.max(0, Number(p.tool) || 0),
+              }))
               .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v))
           : [];
+        const uses = Array.isArray(ev.toolUses)
+          ? ev.toolUses
+              .map((u) => u as { t?: unknown; name?: unknown })
+              .map((u) => ({ t: Number(u.t), name: String(u.name ?? "").trim() }))
+              .filter((u) => Number.isFinite(u.t) && u.name.length > 0)
+          : [];
         setSpeedHistory(points);
+        setToolUses(uses);
         return;
       }
       if (ev.type === "speed") {
         const t = Number(ev.t), v = Math.max(0, Number(ev.v) || 0);
+        const tool = Math.max(0, Number(ev.tool) || 0);
         if (!Number.isFinite(t)) return;
         setSpeedHistory((prev) => {
           if (prev.length && t < prev[prev.length - 1].t) return prev;
           const next = prev.length && prev[prev.length - 1].t === t
-            ? [...prev.slice(0, -1), { t, v }]
-            : [...prev, { t, v }];
+            ? [...prev.slice(0, -1), { t, v, tool }]
+            : [...prev, { t, v, tool }];
+          while (next.length && t - next[0].t > 60_000) next.shift();
+          return next;
+        });
+        return;
+      }
+      if (ev.type === "tool") {
+        const t = Number(ev.t), name = String(ev.name ?? "").trim();
+        if (!Number.isFinite(t) || !name) return;
+        setToolUses((prev) => {
+          if (prev.some((u) => u.t === t && u.name === name)) return prev;
+          const next = [...prev, { t, name }];
           while (next.length && t - next[0].t > 60_000) next.shift();
           return next;
         });
@@ -829,14 +874,24 @@ export default function Page() {
       }
       const id = String(ev.id ?? "");
       if (!id) return;
+      const sessionId = typeof ev.sessionId === "string" && ev.sessionId ? ev.sessionId : null;
+      const itemId = sessionId ? `session:${sessionId}` : id;
+      const matchesItem = (i: LiveItem) => (sessionId ? i.sessionId === sessionId : i.id === itemId);
       if (ev.type === "started") {
-        setLiveItems((prev) => [{
-          id, ts: Number(ev.ts), model: (ev.model as string | null) ?? null,
-          keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
-          stream: Boolean(ev.stream), state: "running" as const, ttftMs: null, chunks: 0, chars: 0,
-          estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
-          requestBytes: (ev.requestBytes as number | null) ?? null,
-        }, ...prev].slice(0, 30));
+        setLiveItems((prev) => {
+          const fresh: LiveItem = {
+            id: itemId, sessionId, ts: Number(ev.ts), model: (ev.model as string | null) ?? null,
+            keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
+            stream: Boolean(ev.stream), state: "running", ttftMs: null, chunks: 0, chars: 0,
+            estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
+            requestBytes: (ev.requestBytes as number | null) ?? null,
+          };
+          const idx = prev.findIndex(matchesItem);
+          if (idx !== -1) {
+            return prev.map((i, n) => (n === idx ? { ...fresh, model: fresh.model ?? i.model } : i));
+          }
+          return [fresh, ...prev].slice(0, 30);
+        });
       } else if (ev.type === "progress") {
         setLiveItems((prev) => {
           const patch = {
@@ -857,42 +912,54 @@ export default function Page() {
             estTextRate: (ev.estTextRate as number | null) ?? null,
             estToolRate: (ev.estToolRate as number | null) ?? null,
           };
-          const idx = prev.findIndex((i) => i.id === id);
+          const idx = prev.findIndex(matchesItem);
           if (idx === -1) {
             // Request started before this dashboard connected: create the row from progress.
-            return [{
-              id, ts: Number(ev.ts ?? (Date.now() - Number(ev.elapsedMs ?? 0))),
+            const fresh: LiveItem = {
+              id: itemId, sessionId, ts: Number(ev.ts ?? (Date.now() - Number(ev.elapsedMs ?? 0))),
               model: (ev.model as string | null) ?? null,
               keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
-              stream: Boolean(ev.stream), state: "running" as const, ...patch,
+              stream: Boolean(ev.stream), state: "running", ...patch,
               promptTokens: patch.promptTokens, estPromptTokens: patch.estPromptTokens,
-            }, ...prev].slice(0, 30);
+            };
+            return [fresh, ...prev].slice(0, 30);
           }
-          return prev.map((i, n) => n === idx
-            ? {
-                ...i,
-                ttftMs: patch.ttftMs ?? i.ttftMs,
-                chunks: patch.chunks || i.chunks,
-                chars: patch.chars || i.chars,
-                promptTokens: patch.promptTokens ?? i.promptTokens ?? null,
-                estPromptTokens: patch.estPromptTokens ?? i.estPromptTokens ?? null,
-                completionTokens: patch.completionTokens ?? i.completionTokens ?? null,
-                requestBytes: patch.requestBytes ?? i.requestBytes ?? null,
-                responseBytes: patch.responseBytes ?? i.responseBytes ?? null,
-                estOutTokens: patch.estOutTokens ?? i.estOutTokens ?? null,
-                estRateRecent: patch.estRateRecent ?? i.estRateRecent ?? null,
-                estThinkingTokens: patch.estThinkingTokens ?? i.estThinkingTokens ?? null,
-                estTextTokens: patch.estTextTokens ?? i.estTextTokens ?? null,
-                estToolTokens: patch.estToolTokens ?? i.estToolTokens ?? null,
-                estThinkingRate: patch.estThinkingRate ?? i.estThinkingRate ?? null,
-                estTextRate: patch.estTextRate ?? i.estTextRate ?? null,
-                estToolRate: patch.estToolRate ?? i.estToolRate ?? null,
-              }
-            : i);
+          return prev.map((i, n) => {
+            if (n !== idx) return i;
+            if (i.state === "done") {
+              return {
+                id: itemId, sessionId, ts: Number(ev.ts ?? Date.now()),
+                model: (ev.model as string | null) ?? i.model,
+                keyLabel: String(ev.keyLabel ?? i.keyLabel), path: String(ev.path ?? i.path),
+                stream: Boolean(ev.stream), state: "running", selected: undefined, ...patch,
+              } as LiveItem;
+            }
+            return {
+              ...i,
+              state: "running",
+              ttftMs: patch.ttftMs ?? i.ttftMs,
+              chunks: patch.chunks || i.chunks,
+              chars: patch.chars || i.chars,
+              promptTokens: patch.promptTokens ?? i.promptTokens ?? null,
+              estPromptTokens: patch.estPromptTokens ?? i.estPromptTokens ?? null,
+              completionTokens: patch.completionTokens ?? i.completionTokens ?? null,
+              requestBytes: patch.requestBytes ?? i.requestBytes ?? null,
+              responseBytes: patch.responseBytes ?? i.responseBytes ?? null,
+              estOutTokens: patch.estOutTokens ?? i.estOutTokens ?? null,
+              estRateRecent: patch.estRateRecent ?? i.estRateRecent ?? null,
+              estThinkingTokens: patch.estThinkingTokens ?? i.estThinkingTokens ?? null,
+              estTextTokens: patch.estTextTokens ?? i.estTextTokens ?? null,
+              estToolTokens: patch.estToolTokens ?? i.estToolTokens ?? null,
+              estThinkingRate: patch.estThinkingRate ?? i.estThinkingRate ?? null,
+              estTextRate: patch.estTextRate ?? i.estTextRate ?? null,
+              estToolRate: patch.estToolRate ?? i.estToolRate ?? null,
+            };
+          });
         });
       } else if (ev.type === "completed") {
         const done = {
           state: "done" as const,
+          sessionId,
           model: (ev.model as string | null) ?? null,
           status: Number(ev.status), promptTokens: (ev.promptTokens as number | null) ?? null,
           completionTokens: (ev.completionTokens as number | null) ?? null,
@@ -907,13 +974,19 @@ export default function Page() {
           toolTokens: (ev.toolTokens as number | null) ?? null,
           splitEstimated: Number(ev.splitEstimated ?? 0),
         };
-        setLiveItems((prev) => prev.some((i) => i.id === id)
-          ? prev.map((i) => (i.id === id ? { ...i, ...done, model: done.model ?? i.model, ttftMs: done.ttftMs ?? i.ttftMs } : i))
-          : [{
-              id, ts: Number(ev.ts ?? Date.now()),
+        setLiveItems((prev) => {
+          const idx = prev.findIndex(matchesItem);
+          if (idx !== -1) {
+            return prev.map((i, n) => (n === idx
+              ? { ...i, ...done, model: done.model ?? i.model, ttftMs: done.ttftMs ?? i.ttftMs, sessionId: i.sessionId ?? sessionId }
+              : i));
+          }
+          return [{
+              id: itemId, ts: Number(ev.ts ?? Date.now()),
               keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
               stream: Boolean(ev.stream), chunks: 0, chars: 0, ...done,
-            }, ...prev].slice(0, 30));
+            }, ...prev].slice(0, 30);
+        });
         loadRef.current();
       }
     };
@@ -1056,7 +1129,7 @@ export default function Page() {
             <Stat label="Avg first token" value={s.avg_ttft_ms > 0 ? fmtMs(s.avg_ttft_ms) : "—"} sub={`avg total latency ${fmtMs(s.avg_latency_ms)}`} />
           </section>
 
-          <LivePanel items={displayItems} status={liveStatus} now={now} history={speedHistory} />
+          <LivePanel items={displayItems} status={liveStatus} now={now} history={speedHistory} toolUses={toolUses} />
 
           {s.requests === 0 ? <Onboarding /> : null}
 
