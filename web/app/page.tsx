@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL, fetchDashboard, type DashboardData } from "@/lib/api";
 import Sidebar from "@/components/Sidebar";
 
@@ -228,14 +228,23 @@ interface LiveItem {
   chars: number;
   status?: number;
   promptTokens?: number | null;
+  estPromptTokens?: number | null;
   completionTokens?: number | null;
   totalTokens?: number | null;
   latencyMs?: number;
   genMs?: number | null;
+  errorDetail?: string | null;
 }
 
 function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; now: number }) {
   const running = items.filter((i) => i.state === "running").length;
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (id: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
   return (
     <section className="panel" aria-label="Live activity">
       <div className="chart-head">
@@ -259,7 +268,8 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
               const genElapsedMs = i.ttftMs !== null ? now - i.ts - i.ttftMs : 0;
               const estRate = genElapsedMs > 500 && estOut > 0 ? (estOut * 1000) / genElapsedMs : 0;
               return (
-                <li key={i.id} className="live-row">
+                <Fragment key={i.id}>
+                <li className="live-row">
                   <span className={i.state === "running" ? "pulse-dot" : "done-dot"} aria-hidden="true" />
                   <span className="live-model" title={i.model ?? i.path}>{i.model ?? i.path}</span>
                   <span className="badge">{i.keyLabel}</span>
@@ -268,7 +278,9 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
                     <span className="live-meta num">
                       {fmt1((now - i.ts) / 1000)}s
                       {i.ttftMs !== null ? ` · first token ${fmtMs(i.ttftMs)}` : " · waiting for first token"}
-                      {i.promptTokens != null ? ` · ${fmt(i.promptTokens)} in` : ""}
+                      {i.promptTokens != null
+                        ? ` · ${fmt(i.promptTokens)} in`
+                        : i.estPromptTokens != null ? ` · ~${fmtCompact(i.estPromptTokens)} in` : ""}
                       {estOut >= 1 ? ` · ~${fmt(estOut)} out` : ""}
                       {estRate > 0 ? ` · ~${fmt1(estRate)} tok/s` : ""}
                       {i.chunks > 0 ? ` · ${fmt(i.chunks)} chunks` : ""}
@@ -281,17 +293,37 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
                       {i.completionTokens != null && i.genMs ? ` · ${fmt1((i.completionTokens * 1000) / i.genMs)} tok/s` : ""}
                       {` · ${fmtMs(i.latencyMs ?? 0)}`}
                       {i.status !== undefined ? ` · ` : ""}
-                      {i.status !== undefined ? <span className={i.status < 400 ? "ok" : "bad"}>{i.status}</span> : null}
+                      {i.status !== undefined ? (
+                        i.errorDetail ? (
+                          <button
+                            type="button"
+                            className={`status-btn ${i.status < 400 ? "ok" : "bad"}`}
+                            aria-expanded={expanded.has(i.id)}
+                            onClick={() => toggle(i.id)}
+                          >
+                            {i.status}
+                          </button>
+                        ) : (
+                          <span className={i.status < 400 ? "ok" : "bad"}>{i.status}</span>
+                        )
+                      ) : null}
                     </span>
                   )}
                 </li>
+                {i.errorDetail && expanded.has(i.id) ? (
+                  <li className="error-detail-row">
+                    <div className="error-detail">{i.errorDetail}</div>
+                  </li>
+                ) : null}
+                </Fragment>
               );
             })}
           </ul>
           {running > 0 ? (
             <p className="muted chart-note">
-              During streaming: input tokens appear as soon as the stream reports them; output and tok/s are estimates
-              from received text (~4 chars/token) and are replaced by exact counts on completion.
+              During streaming: output and tok/s are estimates from received text (incl. reasoning/tool calls,
+              ~4 chars/token); input is exact when the stream reports it, otherwise estimated from request size.
+              All are replaced by exact counts on completion.
             </p>
           ) : null}
         </>
@@ -309,6 +341,7 @@ export default function Page() {
   const [loading, setLoading] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [chartMode, setChartMode] = useState<"cumulative" | "buckets">("cumulative");
+  const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [liveItems, setLiveItems] = useState<LiveItem[]>([]);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [now, setNow] = useState(() => Date.now());
@@ -387,27 +420,57 @@ export default function Page() {
           id, ts: Number(ev.ts), model: (ev.model as string | null) ?? null,
           keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
           stream: Boolean(ev.stream), state: "running" as const, ttftMs: null, chunks: 0, chars: 0,
+          estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
         }, ...prev].slice(0, 8));
       } else if (ev.type === "progress") {
-        setLiveItems((prev) => prev.map((i) => i.id === id
-          ? {
-              ...i,
-              ttftMs: (ev.ttftMs as number | null) ?? i.ttftMs,
-              chunks: Number(ev.chunks ?? i.chunks),
-              chars: Number(ev.chars ?? i.chars),
-              promptTokens: (ev.promptTokens as number | null) ?? i.promptTokens ?? null,
-            }
-          : i));
+        setLiveItems((prev) => {
+          const patch = {
+            ttftMs: (ev.ttftMs as number | null) ?? null,
+            chunks: Number(ev.chunks ?? 0),
+            chars: Number(ev.chars ?? 0),
+            promptTokens: (ev.promptTokens as number | null) ?? null,
+            estPromptTokens: (ev.estPromptTokens as number | null) ?? null,
+          };
+          const idx = prev.findIndex((i) => i.id === id);
+          if (idx === -1) {
+            // Request started before this dashboard connected: create the row from progress.
+            return [{
+              id, ts: Number(ev.ts ?? (Date.now() - Number(ev.elapsedMs ?? 0))),
+              model: (ev.model as string | null) ?? null,
+              keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
+              stream: Boolean(ev.stream), state: "running" as const, ...patch,
+              promptTokens: patch.promptTokens, estPromptTokens: patch.estPromptTokens,
+            }, ...prev].slice(0, 8);
+          }
+          return prev.map((i, n) => n === idx
+            ? {
+                ...i,
+                ttftMs: patch.ttftMs ?? i.ttftMs,
+                chunks: patch.chunks || i.chunks,
+                chars: patch.chars || i.chars,
+                promptTokens: patch.promptTokens ?? i.promptTokens ?? null,
+                estPromptTokens: patch.estPromptTokens ?? i.estPromptTokens ?? null,
+              }
+            : i);
+        });
       } else if (ev.type === "completed") {
-        setLiveItems((prev) => prev.map((i) => i.id === id ? {
-          ...i, state: "done",
-          model: (ev.model as string | null) ?? i.model,
+        const done = {
+          state: "done" as const,
+          model: (ev.model as string | null) ?? null,
           status: Number(ev.status), promptTokens: (ev.promptTokens as number | null) ?? null,
           completionTokens: (ev.completionTokens as number | null) ?? null,
           totalTokens: (ev.totalTokens as number | null) ?? null,
           latencyMs: Number(ev.latencyMs ?? 0), genMs: (ev.genMs as number | null) ?? null,
-          ttftMs: (ev.ttftMs as number | null) ?? i.ttftMs,
-        } : i));
+          ttftMs: (ev.ttftMs as number | null) ?? null,
+          errorDetail: (ev.errorDetail as string | null) ?? null,
+        };
+        setLiveItems((prev) => prev.some((i) => i.id === id)
+          ? prev.map((i) => (i.id === id ? { ...i, ...done, model: done.model ?? i.model, ttftMs: done.ttftMs ?? i.ttftMs } : i))
+          : [{
+              id, ts: Number(ev.ts ?? Date.now()),
+              keyLabel: String(ev.keyLabel ?? "default"), path: String(ev.path ?? ""),
+              stream: Boolean(ev.stream), chunks: 0, chars: 0, ...done,
+            }, ...prev].slice(0, 8));
         loadRef.current();
       }
     };
@@ -470,7 +533,7 @@ export default function Page() {
     id: `db-${r.ts}-${i}`, ts: r.ts, model: r.model, keyLabel: r.key_label, path: r.path,
     stream: r.stream === 1, state: "done", ttftMs: r.ttft_ms, chunks: 0, chars: 0,
     status: r.status, promptTokens: r.prompt_tokens, completionTokens: r.completion_tokens,
-    totalTokens: r.total_tokens, latencyMs: r.latency_ms, genMs: r.gen_ms,
+    totalTokens: r.total_tokens, latencyMs: r.latency_ms, genMs: r.gen_ms, errorDetail: r.error_detail,
   }));
 
   return (
@@ -583,20 +646,46 @@ export default function Page() {
                     <tr><th>Time</th><th>Model</th><th>Key</th><th>In</th><th>Out</th><th>Total</th><th>TTFT</th><th>Tok/s</th><th>Latency</th><th>Status</th></tr>
                   </thead>
                   <tbody>
-                    {data.recent.map((r, i) => (
-                      <tr key={`${r.ts}-${i}`}>
-                        <td className="num">{new Date(r.ts).toLocaleString()}</td>
-                        <td>{r.model ?? "—"}</td>
-                        <td>{r.key_label}</td>
-                        <td className="num">{dash(r.prompt_tokens)}</td>
-                        <td className="num">{dash(r.completion_tokens)}</td>
-                        <td className="num">{dash(r.total_tokens)}</td>
-                        <td className="num">{r.ttft_ms === null ? "—" : fmtMs(r.ttft_ms)}</td>
-                        <td className="num">{r.completion_tokens !== null && r.gen_ms ? fmt1((r.completion_tokens * 1000) / r.gen_ms) : "—"}</td>
-                        <td className="num">{fmtMs(r.latency_ms)}</td>
-                        <td><span className={r.status < 400 ? "ok" : "bad"}>{r.status}</span></td>
-                      </tr>
-                    ))}
+                    {data.recent.map((r, i) => {
+                      const rowKey = `${r.ts}-${i}`;
+                      const isOpen = expandedRow === rowKey;
+                      return (
+                        <Fragment key={rowKey}>
+                          <tr>
+                            <td className="num">{new Date(r.ts).toLocaleString()}</td>
+                            <td>{r.model ?? "—"}</td>
+                            <td>{r.key_label}</td>
+                            <td className="num">{dash(r.prompt_tokens)}</td>
+                            <td className="num">{dash(r.completion_tokens)}</td>
+                            <td className="num">{dash(r.total_tokens)}</td>
+                            <td className="num">{r.ttft_ms === null ? "—" : fmtMs(r.ttft_ms)}</td>
+                            <td className="num">{r.completion_tokens !== null && r.gen_ms ? fmt1((r.completion_tokens * 1000) / r.gen_ms) : "—"}</td>
+                            <td className="num">{fmtMs(r.latency_ms)}</td>
+                            <td>
+                              {r.error_detail ? (
+                                <button
+                                  type="button"
+                                  className={`status-btn ${r.status < 400 ? "ok" : "bad"}`}
+                                  aria-expanded={isOpen}
+                                  onClick={() => setExpandedRow(isOpen ? null : rowKey)}
+                                >
+                                  {r.status}
+                                </button>
+                              ) : (
+                                <span className={r.status < 400 ? "ok" : "bad"}>{r.status}</span>
+                              )}
+                            </td>
+                          </tr>
+                          {r.error_detail && isOpen ? (
+                            <tr className="error-row">
+                              <td colSpan={10}>
+                                <div className="error-detail">{r.error_detail}</div>
+                              </td>
+                            </tr>
+                          ) : null}
+                        </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

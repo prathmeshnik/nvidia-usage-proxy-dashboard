@@ -1,0 +1,9 @@
+# Claude Code -> LiteLLM (Anthropic format) -> this proxy (OpenAI format) -> NVIDIA.
+# Start LiteLLM from a shell where ANTHROPIC_AUTH_TOKEN is your proxy key.
+# No secret is stored in this file.
+model_list:
+  - model_name: qwen-nvidia
+    litellm_params:
+      model: openai/qwen/qwen4-35b-a3b
+      api_base: https://nvidia-usage-proxy.madebynik.workers.dev/v1
+      api_key: os.environ/ANTHROPIC_AUTH_TOKEN

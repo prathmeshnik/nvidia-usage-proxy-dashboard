@@ -143,9 +143,11 @@ curl -s https://<your-worker>/v1/messages \
 ```
 
 **2. Point Claude Code at the proxy** (note: base URL has **no** `/v1` suffix —
-Claude Code appends `/v1/messages` itself; and use `ANTHROPIC_AUTH_TOKEN`, not
-`ANTHROPIC_API_KEY`, because the Worker reads the Bearer header, while
-`ANTHROPIC_API_KEY` is sent as `x-api-key` and would 401):
+Claude Code appends `/v1/messages` itself. The Worker accepts the proxy key
+from either `Authorization: Bearer …` (`ANTHROPIC_AUTH_TOKEN`, recommended — it
+replaces a Claude login immediately) or `x-api-key` (`ANTHROPIC_API_KEY`, which
+Claude Code may ask you to approve once interactively), and strips both headers
+before forwarding with the real NVIDIA key):
 
 ```bash
 export ANTHROPIC_BASE_URL=https://<your-worker>
@@ -163,14 +165,31 @@ claude   # then /status should show the base URL + Auth token; pick models with 
 Persist by putting the same `env` block in `~/.claude/settings.json` — never
 in a project's committed `.claude/settings.json` (it would leak the key).
 
-**Fallback if step 1 returns 404 / a non-Anthropic shape:** your deployment
-doesn't expose `/v1/messages`, so translate with LiteLLM between Claude Code
-and the proxy (LiteLLM speaks Anthropic on one side, OpenAI on the other):
+**Fallback if step 1 returns 404 `model not found`** (verified with
+`qwen/qwen4-35b-a3b` and `nvidia/nemotron-3.5-super-vl-120b-a12b`): the NVIDIA
+gateway does not expose these catalog models on its Anthropic endpoint, even
+though they work via `/v1/chat/completions`. Translate with LiteLLM instead —
+it speaks Anthropic to Claude Code and OpenAI to this proxy, so traffic is
+still logged by the dashboard. A ready-made config is in
+`litellm.claude.yaml` (alias `qwen-nvidia`; change `litellm_params.model` for
+other models). In one terminal (with `ANTHROPIC_AUTH_TOKEN` set to your proxy
+key):
 
 ```bash
-litellm --model openai/<model-id> \
-  --api_base https://<your-worker>/v1 --api_key sk-proxy-<your-proxy-key> --port 4000
-# then: ANTHROPIC_BASE_URL=http://localhost:4000 ANTHROPIC_AUTH_TOKEN=dummy claude
+litellm --config litellm.claude.yaml --host 127.0.0.1 --port 4000
+# if litellm is not installed: pip install litellm
+```
+
+In a second terminal:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+export ANTHROPIC_AUTH_TOKEN=dummy-local
+export ANTHROPIC_MODEL=qwen-nvidia
+export ANTHROPIC_DEFAULT_OPUS_MODEL=qwen-nvidia
+export ANTHROPIC_DEFAULT_SONNET_MODEL=qwen-nvidia
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen-nvidia
+claude
 ```
 
 Either way, only the proxy key ever reaches a client machine; the real

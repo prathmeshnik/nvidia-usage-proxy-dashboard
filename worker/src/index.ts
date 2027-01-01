@@ -62,6 +62,49 @@ interface LogRow {
   ttftMs: number | null;
   genMs: number | null;
   stream: number;
+  errorDetail: string | null;
+}
+
+/** One-line, length-capped upstream error text (message only, never bodies/prompts). */
+function cleanErrorDetail(status: number, message: string): string {
+  const msg = message.replace(/\s+/g, " ").trim().slice(0, 480) || "unknown error";
+  return `${status}: ${msg}`.slice(0, 500);
+}
+
+function sumStringLengths(v: unknown): number {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) return v.reduce((n, item) => n + sumStringLengths(item), 0);
+  if (v && typeof v === "object") return Object.values(v as Record<string, unknown>).reduce((n, item) => n + sumStringLengths(item), 0);
+  return 0;
+}
+
+function deltaTextLength(v: unknown): number {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) return v.reduce((n, item) => n + deltaTextLength(item), 0);
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return deltaTextLength(o.text) + deltaTextLength(o.content) + deltaTextLength(o.value);
+  }
+  return 0;
+}
+
+/** Rough prompt-size estimate for live display only; exact counts arrive in final usage. */
+function estimatePromptTokens(parsed: Record<string, unknown>): number | null {
+  const total = sumStringLengths(parsed.messages) + sumStringLengths(parsed.system)
+    + sumStringLengths(parsed.input) + sumStringLengths(parsed.tools);
+  return total > 0 ? Math.round(total / 4) : null;
+}
+
+function errorMessageOf(data: unknown, fallback: string): string {
+  if (data && typeof data === "object") {
+    const e = (data as { error?: { message?: unknown; type?: unknown }; message?: unknown }).error;
+    const raw = e?.message ?? (data as { message?: unknown }).message;
+    if (typeof raw === "string" && raw.trim()) {
+      const type = typeof e?.type === "string" && e.type ? ` (${e.type})` : "";
+      return `${raw}${type}`;
+    }
+  }
+  return fallback;
 }
 
 const corsHeaders = {
@@ -124,12 +167,12 @@ async function log(env: Env, row: LogRow): Promise<void> {
   try {
     await env.DB.prepare(
       `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
-        total_tokens, status, latency_ms, ttft_ms, gen_ms, stream)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
-        row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream,
+        row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
       )
       .run();
   } catch (e) {
@@ -183,7 +226,7 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
     ).bind(since).all(),
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
-              status, latency_ms, ttft_ms, gen_ms, stream
+              status, latency_ms, ttft_ms, gen_ms, stream, error_detail
        FROM logs WHERE ts >= ? ORDER BY ts DESC LIMIT 50`,
     ).bind(since).all(),
   ]);
@@ -331,7 +374,8 @@ async function listModels(req: Request, env: Env): Promise<Response> {
 }
 
 async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
-  const supplied = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  const supplied = bearer || (req.headers.get("x-api-key") ?? "").trim();
   const label = parseProxyKeys(env.PROXY_API_KEY).get(supplied) ?? (await dbProxyLabel(env, supplied));
   if (!label) return json({ error: { message: "invalid proxy api key", type: "invalid_request_error" } }, 401);
 
@@ -342,14 +386,17 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   let bodyText: string | undefined;
   let model: string | null = null;
   let stream = false;
+  let estPromptTokens: number | null = null;
   if (req.method === "POST") {
     bodyText = await req.text();
     try {
       const parsed = JSON.parse(bodyText) as Record<string, unknown>;
       model = typeof parsed.model === "string" ? parsed.model : null;
       stream = parsed.stream === true;
-      if (stream) {
+      estPromptTokens = estimatePromptTokens(parsed);
+      if (stream && url.pathname.endsWith("/chat/completions")) {
         // Ask upstream to put final token usage in the last stream chunk.
+        // Anthropic-format requests (e.g. /v1/messages) reject this OpenAI-only field.
         parsed.stream_options = { ...(parsed.stream_options as object | undefined), include_usage: true };
         bodyText = JSON.stringify(parsed);
       }
@@ -360,12 +407,13 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 
   pushLive(env, ctx, {
     type: "started", id: reqId, ts: start, model, keyLabel: label,
-    path: url.pathname, stream,
+    path: url.pathname, stream, estPromptTokens,
   });
 
   const headers = new Headers(req.headers);
   headers.delete("host");
   headers.delete("authorization");
+  headers.delete("x-api-key");
   headers.set("Authorization", `Bearer ${env.NVIDIA_API_KEY}`);
   if (bodyText !== undefined) headers.delete("content-length");
 
@@ -378,21 +426,22 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     });
   } catch (e) {
     const latencyMs = Date.now() - start;
+    const errorDetail = cleanErrorDetail(502, `upstream unreachable: ${e instanceof Error ? e.message : String(e)}`);
     pushLive(env, ctx, {
       type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
       status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
-      latencyMs, ttftMs: null, genMs: null,
+      latencyMs, ttftMs: null, genMs: null, errorDetail,
     });
     ctx.waitUntil(log(env, {
       ts: start, keyLabel: label, path: url.pathname, model,
       promptTokens: null, completionTokens: null, totalTokens: null,
-      status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0,
+      status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
     }));
     return json({ error: { message: `upstream unreachable: ${String(e)}`, type: "api_error" } }, 502);
   }
 
   const isStream = stream && upstream.body && (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
-  const baseRow = (): Omit<LogRow, "promptTokens" | "completionTokens" | "totalTokens" | "ttftMs" | "genMs" | "latencyMs"> => ({
+  const baseRow = (): Omit<LogRow, "promptTokens" | "completionTokens" | "totalTokens" | "ttftMs" | "genMs" | "latencyMs" | "errorDetail"> => ({
     ts: start, keyLabel: label, path: url.pathname, model, status: upstream.status, stream: stream ? 1 : 0,
   });
 
@@ -401,6 +450,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     let anthropicIn: number | null = null;
     let anthropicOut: number | null = null;
     let ttftMs: number | null = null;
+    let streamError: string | null = null;
     let chunks = 0;
     let chars = 0;
     let lastPush = 0;
@@ -412,14 +462,34 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         const data = JSON.parse(line.slice(5).trim()) as {
           usage?: Usage; model?: string; type?: string;
           message?: { usage?: Usage; model?: string };
-          choices?: { delta?: { content?: string } }[];
-          delta?: { text?: string };
+          choices?: {
+            delta?: {
+              content?: unknown; reasoning_content?: unknown; reasoning?: unknown;
+              tool_calls?: { function?: { arguments?: unknown } }[];
+            };
+          }[];
+          delta?: { text?: unknown; thinking?: unknown; partial_json?: unknown };
+          error?: { message?: string; type?: string };
         };
+        if (data.error?.message) {
+          streamError = data.error.type ? `${data.error.message} (${data.error.type})` : data.error.message;
+        }
         if (data.usage) usage = data.usage;
         if (data.model) model = data.model;
         // Progress signal only — exact tokens arrive in the final usage chunk.
-        const piece = data.choices?.[0]?.delta?.content ?? data.delta?.text;
-        if (typeof piece === "string") chars += piece.length;
+        // Count visible text plus reasoning and tool-call arguments, which is
+        // most of what coding agents emit (and what their TPS counters count).
+        let pieceLen = 0;
+        const d = data.choices?.[0]?.delta;
+        if (d) {
+          pieceLen += deltaTextLength(d.content) + deltaTextLength(d.reasoning_content) + deltaTextLength(d.reasoning);
+          for (const tc of d.tool_calls ?? []) pieceLen += deltaTextLength(tc.function?.arguments);
+        }
+        if (data.delta) {
+          pieceLen += deltaTextLength(data.delta.text) + deltaTextLength(data.delta.thinking)
+            + deltaTextLength(data.delta.partial_json);
+        }
+        chars += pieceLen;
         // Anthropic stream: input usage arrives on message_start, output on message_delta.
         if (data.type === "message_start" && data.message?.usage) {
           anthropicIn = data.message.usage.input_tokens ?? anthropicIn;
@@ -434,17 +504,18 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       transform(chunk, controller) {
         if (ttftMs === null) ttftMs = Date.now() - start;
         chunks++;
-        if (Date.now() - lastPush > 500) {
-          lastPush = Date.now();
-          pushLive(env, ctx, {
-            type: "progress", id: reqId, elapsedMs: Date.now() - start, ttftMs, chunks, chars,
-            promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
-          });
-        }
         buffer += decoder.decode(chunk, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
         lines.forEach(handleLine);
+        if (Date.now() - lastPush > 500) {
+          lastPush = Date.now();
+          pushLive(env, ctx, {
+            type: "progress", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
+            elapsedMs: Date.now() - start, ttftMs, chunks, chars, estPromptTokens,
+            promptTokens: usage?.prompt_tokens ?? anthropicIn ?? usage?.input_tokens ?? null,
+          });
+        }
         controller.enqueue(chunk);
       },
       flush() {
@@ -455,13 +526,18 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         const completionTokens = usage?.completion_tokens ?? anthropicOut ?? usage?.output_tokens ?? null;
         const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
         const genMs = ttftMs !== null ? latencyMs - ttftMs : null;
+        const errorDetail = streamError
+          ? cleanErrorDetail(upstream.status, streamError)
+          : upstream.status >= 400
+            ? cleanErrorDetail(upstream.status, "stream ended with an error")
+            : null;
         pushLive(env, ctx, {
           type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
-          status: upstream.status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs,
+          status: upstream.status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
         });
         ctx.waitUntil(log(env, {
           ...baseRow(),
-          promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs,
+          promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
         }));
       },
     });
@@ -475,24 +551,29 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     const textPromise = upstream.clone().text();
     ctx.waitUntil(textPromise.then((text) => {
       let usage: Usage | undefined;
+      let parsed: unknown;
       try {
-        const data = JSON.parse(text) as { usage?: Usage; model?: string };
-        usage = data.usage;
-        if (data.model) model = data.model;
+        parsed = JSON.parse(text) as { usage?: Usage; model?: string };
+        usage = (parsed as { usage?: Usage }).usage;
+        const m = (parsed as { model?: string }).model;
+        if (m) model = m;
       } catch { /* non-JSON upstream body */ }
       const latencyMs = Date.now() - start;
       const promptTokens = usage?.prompt_tokens ?? usage?.input_tokens ?? null;
       const completionTokens = usage?.completion_tokens ?? usage?.output_tokens ?? null;
       const totalTokens = usage?.total_tokens ?? (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null);
+      const errorDetail = upstream.status >= 400
+        ? cleanErrorDetail(upstream.status, errorMessageOf(parsed, text))
+        : null;
       pushLive(env, ctx, {
         type: "completed", id: reqId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: upstream.status, promptTokens, completionTokens, totalTokens,
-        latencyMs, ttftMs: null, genMs: latencyMs,
+        latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
       });
       return log(env, {
         ...baseRow(),
         promptTokens, completionTokens, totalTokens,
-        latencyMs, ttftMs: null, genMs: latencyMs,
+        latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
       });
     }).catch(() => undefined));
   }
@@ -502,6 +583,11 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
+    // Clients configured with a trailing-slash base URL can produce
+    // "//v1/messages"; normalize so routing and upstream paths stay canonical.
+    if (url.pathname.includes("//")) {
+      url.pathname = url.pathname.replace(/\/{2,}/g, "/");
+    }
     if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
     if (url.pathname === "/health") return json({ ok: true });
     if (url.pathname === "/api/live") {

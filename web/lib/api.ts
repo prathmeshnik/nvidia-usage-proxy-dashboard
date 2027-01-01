@@ -38,6 +38,7 @@ export interface LogRow {
   ttft_ms: number | null;
   gen_ms: number | null;
   stream: number;
+  error_detail: string | null;
 }
 
 export interface DashboardData {
