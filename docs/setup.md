@@ -229,9 +229,13 @@ deletes proxy keys and admin (dashboard login) tokens. Generated keys are
 stored in D1 both as a SHA-256 hash (used for authentication) and as a value
 readable only by an authenticated Settings request. Keys created before
 `0005_key_value.sql` cannot be recovered; delete and recreate them to reveal
-them. The NVIDIA upstream key and the optional env fallback keys stay in
-Worker secrets (Cloudflare cannot return secret values), so Settings displays
-them as status only.
+them. The upstream NVIDIA key can also be added or rotated from Settings; it is
+stored server-side in D1 (`settings` table) and takes precedence over the
+`NVIDIA_API_KEY` Worker secret, which remains supported as a fallback and for
+initial setup. The expected `PROXY_API_KEY` / `DASHBOARD_TOKEN` env values stay
+in Worker secrets (Cloudflare cannot return secret values), so Settings
+displays them as status only. Apply `0007_settings.sql` (or run `./deploy.sh`)
+before saving an NVIDIA key from the browser.
 
 Apply pending migrations and redeploy with the repo-root script:
 

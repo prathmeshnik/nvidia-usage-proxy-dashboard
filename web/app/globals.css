@@ -638,6 +638,8 @@ tbody tr:hover { background: var(--row-hover); }
 .create-row button { background: var(--btn-bg); color: var(--btn-ink); border-color: transparent; font-weight: 600; }
 .create-row button:hover { background: var(--btn-bg-hover); border-color: transparent; }
 .create-row button:disabled, .key-actions button:disabled { opacity: 0.4; cursor: not-allowed; }
+.nvidia-key-form { margin: 0 0 12px; }
+.nvidia-key-form input { min-width: 0; flex: 1 1 100%; }
 .key-actions button.danger { color: var(--bad); }
 .key-actions button.danger:hover { background: var(--danger-bg); border-color: var(--danger-border); }
 
@@ -742,26 +744,54 @@ tbody tr:hover { background: var(--row-hover); }
 .model-modal-actions { display: flex; justify-content: flex-end; margin-top: 18px; }
 
 .gate {
-  min-height: 100dvh; display: grid; place-items: center; padding: 20px;
-  background: var(--bg);
+  min-height: 100dvh; display: grid; place-items: center; padding: 32px 20px;
+  background:
+    radial-gradient(640px 420px at 50% 18%, var(--canvas-glow), transparent 72%),
+    var(--bg);
 }
+.gate-shell { width: min(430px, 100%); display: grid; gap: 20px; }
+.gate-brand { display: flex; align-items: center; gap: 10px; padding: 0 4px; }
+.gate-brand .brand-name { color: var(--ink); }
 .gate-card {
-  background: var(--panel);
-  border: 1px solid var(--line-strong); border-top: 3px solid var(--accent); border-radius: 16px;
-  padding: 32px; width: min(400px, 100%); display: grid; gap: 10px;
+  background: linear-gradient(180deg, var(--panel-top), var(--panel-bottom));
+  border: 1px solid var(--line); border-radius: 20px;
+  padding: 32px; display: grid; gap: 18px;
+  box-shadow: var(--panel-shadow);
 }
-.gate-card h1 { margin: 0; font-size: 23px; letter-spacing: -0.025em; }
+.gate-head { display: grid; gap: 8px; }
+.gate-kicker { font-size: 12px; font-weight: 500; color: var(--accent); }
+.gate-card h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.15; }
 .gate-card p { margin: 0; color: var(--secondary); font-size: 13.5px; }
-.gate-card label { font-size: 12px; font-weight: 500; color: var(--secondary); margin-top: 6px; }
+.gate-card .gate-error {
+  margin: 0; padding: 10px 12px; border-radius: 10px;
+  background: var(--danger-bg); border: 1px solid var(--danger-border);
+  color: var(--danger-ink); font-size: 12.5px;
+}
+.gate-field { display: grid; gap: 8px; }
+.gate-card label { font-size: 12px; font-weight: 500; color: var(--secondary); }
+.gate-input { position: relative; }
 .gate-card input {
-  font-size: 13px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 9px;
-  background: var(--input-bg); color: var(--ink); transition: border-color 140ms ease, box-shadow 140ms ease;
+  width: 100%; height: 42px; font-size: 13px; padding: 0 68px 0 12px;
+  border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--input-bg); color: var(--ink);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
-.gate-card button {
-  font-weight: 600; padding: 10px 12px; border: 0; border-radius: 9px; margin-top: 4px;
-  background: var(--btn-bg); color: var(--btn-ink); cursor: pointer; transition: background-color 140ms ease;
+.gate-card input::placeholder { color: var(--muted); }
+.gate-card input:focus { border-color: var(--accent); outline: none; box-shadow: var(--ring); }
+.gate-reveal {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+  border: 0; background: transparent; color: var(--secondary);
+  font-size: 11.5px; font-weight: 500; padding: 6px 8px; border-radius: 7px; cursor: pointer;
 }
-.gate-card button:hover { background: var(--btn-bg-hover); }
+.gate-reveal:hover { color: var(--ink); background: var(--hover-bg); }
+.gate-card .gate-submit {
+  height: 42px; font-weight: 600; font-size: 13.5px; padding: 0 14px;
+  border: 0; border-radius: 10px; background: var(--btn-bg); color: var(--btn-ink);
+  cursor: pointer; transition: background-color 140ms ease, opacity 140ms ease;
+}
+.gate-card .gate-submit:hover { background: var(--btn-bg-hover); }
+.gate-card .gate-submit:disabled { opacity: 0.45; cursor: not-allowed; }
+.gate-card .gate-hint { font-size: 12px; color: var(--muted); }
 .gate-link { font-weight: 500; color: var(--accent); text-decoration: none; }
 .gate-link:hover { text-decoration: underline; }
 

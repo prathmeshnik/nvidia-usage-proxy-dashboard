@@ -317,6 +317,24 @@ async function dbProxyLabel(env: Env, supplied: string): Promise<string | null> 
   return row?.label ?? null;
 }
 
+const NVIDIA_KEY_SETTING = "nvidia_api_key";
+
+async function storedNvidiaKey(env: Env): Promise<string | null> {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+      .bind(NVIDIA_KEY_SETTING)
+      .first<{ value: string }>();
+    return row?.value || null;
+  } catch (e) {
+    console.error("nvidia key lookup failed", e);
+    return null;
+  }
+}
+
+async function nvidiaKey(env: Env): Promise<string> {
+  return (await storedNvidiaKey(env)) ?? env.NVIDIA_API_KEY ?? "";
+}
+
 function parseProxyKeys(raw: string): Map<string, string> {
   const map = new Map<string, string>();
   for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
@@ -569,6 +587,9 @@ async function getSettings(req: Request, env: Env): Promise<Response> {
      GROUP BY k.id ORDER BY k.kind, k.created_at`,
   ).all<ApiKeyRow & { requests: number; tokens: number; last_used_at: number | null }>();
 
+  const hasStoredNvidiaKey = Boolean(await storedNvidiaKey(env));
+  const nvidiaKeySource = hasStoredNvidiaKey ? "dashboard" : env.NVIDIA_API_KEY ? "env" : "none";
+
   return json({
     keys: keys.results.map((k) => ({
       id: k.id, kind: k.kind, label: k.label, keyPrefix: k.key_prefix, key: k.key_value,
@@ -577,11 +598,35 @@ async function getSettings(req: Request, env: Env): Promise<Response> {
       isCurrent: presentedHash !== null && k.key_hash === presentedHash,
     })),
     env: {
-      nvidiaKeyConfigured: Boolean(env.NVIDIA_API_KEY),
+      nvidiaKeyConfigured: nvidiaKeySource !== "none",
+      nvidiaKeySource,
       dashboardTokenConfigured: Boolean(env.DASHBOARD_TOKEN),
       proxyKeyLabels: [...parseProxyKeys(env.PROXY_API_KEY).values()],
     },
   });
+}
+
+async function putNvidiaKey(req: Request, env: Env): Promise<Response> {
+  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
+  let body: { key?: unknown };
+  try { body = (await req.json()) as typeof body; } catch { return json({ error: "invalid JSON" }, 400); }
+  const key = typeof body.key === "string" ? body.key.trim() : "";
+  if (!key || key.length > 512 || /\s/.test(key)) {
+    return json({ error: "Enter a single NVIDIA API key with no spaces." }, 400);
+  }
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).bind(NVIDIA_KEY_SETTING, key, Date.now()).run();
+  modelsCache = null;
+  return json({ ok: true });
+}
+
+async function deleteNvidiaKey(req: Request, env: Env): Promise<Response> {
+  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
+  await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(NVIDIA_KEY_SETTING).run();
+  modelsCache = null;
+  return json({ ok: true });
 }
 
 async function createKey(req: Request, env: Env): Promise<Response> {
@@ -641,7 +686,7 @@ async function listModels(req: Request, env: Env): Promise<Response> {
   }
   const base = (env.NVIDIA_BASE_URL ?? "https://integrate.api.nvidia.com").replace(/\/$/, "");
   const upstream = await fetch(`${base}/v1/models`, {
-    headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` },
+    headers: { Authorization: `Bearer ${await nvidiaKey(env)}` },
   });
   if (!upstream.ok) return json({ error: `upstream models returned ${upstream.status}` }, 502);
   const data = (await upstream.json()) as { data?: { id: string }[] };
@@ -711,7 +756,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   headers.delete("accept-encoding");
   headers.delete("connection");
   headers.delete("transfer-encoding");
-  headers.set("Authorization", `Bearer ${env.NVIDIA_API_KEY}`);
+  headers.set("Authorization", `Bearer ${await nvidiaKey(env)}`);
   if (bodyText !== undefined) headers.delete("content-length");
 
   let upstream: Response;
@@ -1016,29 +1061,38 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(req.url);
-    // Clients configured with a trailing-slash base URL can produce
-    // "//v1/messages"; normalize so routing and upstream paths stay canonical.
-    if (url.pathname.includes("//")) {
-      url.pathname = url.pathname.replace(/\/{2,}/g, "/");
-    }
-    if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
-    if (url.pathname === "/health") return json({ ok: true });
-    if (url.pathname === "/api/live") {
-      // Browsers cannot set headers on WebSocket upgrades, so the token rides the query string.
-      if (!(await validateToken(url.searchParams.get("token") ?? "", env))) {
-        return json({ error: "unauthorized" }, 401);
+    try {
+      const url = new URL(req.url);
+      // Clients configured with a trailing-slash base URL can produce
+      // "//v1/messages"; normalize so routing and upstream paths stay canonical.
+      if (url.pathname.includes("//")) {
+        url.pathname = url.pathname.replace(/\/{2,}/g, "/");
       }
-      return env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global")).fetch(req);
+      if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+      if (url.pathname === "/health") return json({ ok: true });
+      if (url.pathname === "/api/live") {
+        // Browsers cannot set headers on WebSocket upgrades, so the token rides the query string.
+        if (!(await validateToken(url.searchParams.get("token") ?? "", env))) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        return env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global")).fetch(req);
+      }
+      if (url.pathname === "/api/dashboard" && req.method === "GET") return dashboard(req, env);
+      if (url.pathname === "/api/settings" && req.method === "GET") return getSettings(req, env);
+      if (url.pathname === "/api/settings/nvidia-key") {
+        if (req.method === "POST") return putNvidiaKey(req, env);
+        if (req.method === "DELETE") return deleteNvidiaKey(req, env);
+      }
+      if (url.pathname === "/api/models" && req.method === "GET") return listModels(req, env);
+      if (url.pathname === "/api/keys" && req.method === "POST") return createKey(req, env);
+      const keyMatch = url.pathname.match(/^\/api\/keys\/(\d+)$/);
+      if (keyMatch && req.method === "PATCH") return patchKey(req, env, Number(keyMatch[1]));
+      if (keyMatch && req.method === "DELETE") return deleteKey(req, env, Number(keyMatch[1]));
+      if (url.pathname.startsWith("/v1/")) return proxy(req, env, ctx, url);
+      return json({ error: "not found" }, 404);
+    } catch (e) {
+      console.error("request failed", e);
+      return json({ error: "internal server error" }, 500);
     }
-    if (url.pathname === "/api/dashboard" && req.method === "GET") return dashboard(req, env);
-    if (url.pathname === "/api/settings" && req.method === "GET") return getSettings(req, env);
-    if (url.pathname === "/api/models" && req.method === "GET") return listModels(req, env);
-    if (url.pathname === "/api/keys" && req.method === "POST") return createKey(req, env);
-    const keyMatch = url.pathname.match(/^\/api\/keys\/(\d+)$/);
-    if (keyMatch && req.method === "PATCH") return patchKey(req, env, Number(keyMatch[1]));
-    if (keyMatch && req.method === "DELETE") return deleteKey(req, env, Number(keyMatch[1]));
-    if (url.pathname.startsWith("/v1/")) return proxy(req, env, ctx, url);
-    return json({ error: "not found" }, 404);
   },
 };

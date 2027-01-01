@@ -85,10 +85,13 @@ export interface ApiKeyMeta {
   isCurrent: boolean;
 }
 
+export type NvidiaKeySource = "dashboard" | "env" | "none";
+
 export interface SettingsData {
   keys: ApiKeyMeta[];
   env: {
     nvidiaKeyConfigured: boolean;
+    nvidiaKeySource: NvidiaKeySource;
     dashboardTokenConfigured: boolean;
     proxyKeyLabels: string[];
   };
@@ -128,6 +131,22 @@ export async function deleteKey(token: string, id: number): Promise<void> {
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `delete failed (${res.status})`);
+  }
+}
+
+export async function saveNvidiaKey(token: string, key: string): Promise<void> {
+  const res = await authed(token, "/api/settings/nvidia-key", { method: "POST", body: JSON.stringify({ key }) });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `save key failed (${res.status})`);
+  }
+}
+
+export async function clearNvidiaKey(token: string): Promise<void> {
+  const res = await authed(token, "/api/settings/nvidia-key", { method: "DELETE" });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `remove key failed (${res.status})`);
   }
 }
 

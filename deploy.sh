@@ -3,10 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "==> Applying D1 migrations"
-(cd "$ROOT/worker" && npm run db:migrate:remote)
-
-echo "==> Deploying Worker"
+echo "==> Deploying Worker (applies D1 migrations first)"
 (cd "$ROOT/worker" && npm run deploy)
 
 echo "==> Building and deploying dashboard"

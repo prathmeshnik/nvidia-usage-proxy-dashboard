@@ -739,6 +739,7 @@ function LivePanel({ items, status, now, history, toolUses }: { items: LiveItem[
 export default function Page() {
   const [token, setToken] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [range, setRange] = useState<RangeKey>("7d");
   const [customFrom, setCustomFrom] = useState(() => toLocalInput(Date.now() - 3_600_000));
   const [customTo, setCustomTo] = useState(() => toLocalInput(Date.now()));
@@ -1020,31 +1021,58 @@ export default function Page() {
   if (!token) {
     return (
       <main className="gate">
-        <form
-          className="gate-card"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const t = draft.trim();
-            if (!t) return;
-            sessionStorage.setItem("dashboard_token", t);
-            tokenRef.current = t;
-            setToken(t);
-          }}
-        >
-          <h1>NVIDIA API Usage</h1>
-          <p>Enter your dashboard token to view token usage and request logs.</p>
-          {error ? <p className="error" role="alert">{error}</p> : null}
-          <label htmlFor="token">Dashboard token</label>
-          <input
-            id="token"
-            type="password"
-            autoComplete="current-password"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="DASHBOARD_TOKEN"
-          />
-          <button type="submit">Unlock dashboard</button>
-        </form>
+        <div className="gate-shell">
+          <div className="gate-brand">
+            <span className="brand-mark" aria-hidden="true" />
+            <span className="brand-name">NVIDIA Usage</span>
+          </div>
+          <form
+            className="gate-card"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const t = draft.trim();
+              if (!t) return;
+              setError(null);
+              sessionStorage.setItem("dashboard_token", t);
+              tokenRef.current = t;
+              setToken(t);
+            }}
+          >
+            <div className="gate-head">
+              <span className="gate-kicker">Dashboard access</span>
+              <h1>Enter your dashboard token</h1>
+              <p>View token usage, request history, and live activity for your NVIDIA proxy.</p>
+            </div>
+            {error ? <p className="gate-error" role="alert">{error}</p> : null}
+            <div className="gate-field">
+              <label htmlFor="token">Dashboard token</label>
+              <div className="gate-input">
+                <input
+                  id="token"
+                  type={showToken ? "text" : "password"}
+                  autoComplete="current-password"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  placeholder="DASHBOARD_TOKEN"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="gate-reveal"
+                  onClick={() => setShowToken((v) => !v)}
+                  aria-label={showToken ? "Hide token" : "Show token"}
+                  aria-pressed={showToken}
+                >
+                  {showToken ? "Hide" : "Show"}
+                </button>
+              </div>
+            </div>
+            <button type="submit" className="gate-submit" disabled={!draft.trim()}>
+              Unlock dashboard
+            </button>
+            <p className="gate-hint">The token is kept in this browser tab and sent only to your Worker.</p>
+          </form>
+        </div>
       </main>
     );
   }

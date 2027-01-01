@@ -4,9 +4,11 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   API_URL,
+  clearNvidiaKey,
   createKey,
   deleteKey,
   fetchSettings,
+  saveNvidiaKey,
   setKeyEnabled,
   type ApiKeyMeta,
   type KeyKind,
@@ -195,6 +197,10 @@ export default function SettingsPage() {
   const [data, setData] = useState<SettingsData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [endpointCopied, setEndpointCopied] = useState(false);
+  const [nvidiaInput, setNvidiaInput] = useState("");
+  const [nvidiaBusy, setNvidiaBusy] = useState(false);
+  const [nvidiaError, setNvidiaError] = useState<string | null>(null);
+  const [nvidiaNotice, setNvidiaNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!token) return;
@@ -212,6 +218,28 @@ export default function SettingsPage() {
   }, [token]);
 
   useEffect(() => { void load(); }, [load]);
+
+  async function updateNvidiaKey(action: "save" | "clear") {
+    if (!token) return;
+    setNvidiaBusy(true);
+    setNvidiaError(null);
+    setNvidiaNotice(null);
+    try {
+      if (action === "save") {
+        await saveNvidiaKey(token, nvidiaInput.trim());
+        setNvidiaInput("");
+        setNvidiaNotice("NVIDIA API key saved. New requests use it immediately.");
+      } else {
+        await clearNvidiaKey(token);
+        setNvidiaNotice("Saved key removed.");
+      }
+      await load();
+    } catch (e) {
+      setNvidiaError(e instanceof Error ? e.message : "Failed to update NVIDIA API key.");
+    } finally {
+      setNvidiaBusy(false);
+    }
+  }
 
   if (token === undefined) {
     return (
@@ -238,6 +266,7 @@ export default function SettingsPage() {
   const activeProxy = proxyKeys.filter((k) => k.enabled).length;
   const activeAdmin = adminKeys.filter((k) => k.enabled).length;
   const endpoint = `${API_URL}/v1`;
+  const nvidiaSource = data?.env.nvidiaKeySource ?? (data?.env.nvidiaKeyConfigured ? "env" : "none");
 
   return (
     <main className="wrap">
@@ -271,7 +300,13 @@ export default function SettingsPage() {
             <div className="setting-stat">
               <span className="setting-stat-label">Upstream NVIDIA key</span>
               <strong className={data.env.nvidiaKeyConfigured ? "ok" : "bad"}>{data.env.nvidiaKeyConfigured ? "Configured" : "Missing"}</strong>
-              <span className="setting-stat-sub">Stored as the NVIDIA_API_KEY Worker secret</span>
+              <span className="setting-stat-sub">
+                {nvidiaSource === "dashboard"
+                  ? "Saved from the dashboard (stored in D1)"
+                  : nvidiaSource === "env"
+                    ? "Stored as the NVIDIA_API_KEY Worker secret"
+                    : "Not configured"}
+              </span>
             </div>
           </section>
 
@@ -330,11 +365,54 @@ export default function SettingsPage() {
               <section className="panel">
                 <h2>Upstream NVIDIA key</h2>
                 <p className="muted section-desc">
-                  {data.env.nvidiaKeyConfigured
-                    ? "Configured as the NVIDIA_API_KEY Worker secret. Its value is never displayed or sent to the browser."
-                    : "Not configured — set it with the command below."}{" "}
+                  {nvidiaSource === "dashboard"
+                    ? "Configured from this dashboard. The value is stored server-side and never sent back to the browser."
+                    : nvidiaSource === "env"
+                      ? "Configured as the NVIDIA_API_KEY Worker secret. A key saved here takes precedence over it."
+                      : "Not configured. Paste your NVIDIA API key below to start proxying requests."}{" "}
                   Rotate it any time; old clients keep working because they only hold proxy keys.
                 </p>
+                <form
+                  className="create-row nvidia-key-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!nvidiaInput.trim() || nvidiaBusy) return;
+                    void updateNvidiaKey("save");
+                  }}
+                >
+                  <label htmlFor="nvidia-key">{nvidiaSource === "dashboard" ? "Replace saved key" : "Add NVIDIA API key"}</label>
+                  <input
+                    id="nvidia-key"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={nvidiaInput}
+                    onChange={(e) => setNvidiaInput(e.target.value)}
+                    placeholder="nvapi-..."
+                    maxLength={512}
+                    disabled={nvidiaBusy}
+                  />
+                  <button type="submit" disabled={nvidiaBusy || !nvidiaInput.trim()}>
+                    {nvidiaBusy ? "Saving…" : "Save key"}
+                  </button>
+                </form>
+                {nvidiaSource === "dashboard" ? (
+                  <button
+                    type="button"
+                    className="copy-btn"
+                    disabled={nvidiaBusy}
+                    onClick={() => {
+                      if (window.confirm("Remove the saved NVIDIA API key? The proxy will fall back to the Worker secret, if configured.")) {
+                        void updateNvidiaKey("clear");
+                      }
+                    }}
+                  >
+                    Remove saved key
+                  </button>
+                ) : null}
+                {nvidiaError ? <p className="error" role="alert">{nvidiaError}</p> : null}
+                {nvidiaNotice ? <p className="muted" role="status">{nvidiaNotice}</p> : null}
+                <p className="muted">Fallback with the Worker secret:</p>
                 <pre className="cmd-box">cd worker
 npx wrangler secret put NVIDIA_API_KEY</pre>
                 <p className="muted">
