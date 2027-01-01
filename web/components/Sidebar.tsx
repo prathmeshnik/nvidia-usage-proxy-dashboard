@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { API_URL } from "@/lib/api";
@@ -24,10 +24,25 @@ const LINKS = [
   { href: "/settings", label: "Settings", icon: "settings" },
 ] as const;
 
+type Theme = "dark" | "light";
+
 export default function Sidebar() {
   const pathname = usePathname();
   const [copied, setCopied] = useState(false);
+  const [theme, setThemeState] = useState<Theme>("dark");
   const baseUrl = `${API_URL}/v1`;
+
+  useEffect(() => {
+    setThemeState(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+  }, []);
+
+  const chooseTheme = (next: Theme) => {
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem("theme", next);
+    } catch { /* storage unavailable */ }
+    setThemeState(next);
+  };
 
   return (
     <aside className="sidebar">
@@ -52,6 +67,15 @@ export default function Sidebar() {
           </Link>
         ))}
       </nav>
+
+      <div className="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" className={theme === "dark" ? "active" : ""} aria-pressed={theme === "dark"} onClick={() => chooseTheme("dark")}>
+          Dark
+        </button>
+        <button type="button" className={theme === "light" ? "active" : ""} aria-pressed={theme === "light"} onClick={() => chooseTheme("light")}>
+          Light
+        </button>
+      </div>
 
       <div className="side-bottom">
         <div className="side-bottom-label">Proxy base URL</div>

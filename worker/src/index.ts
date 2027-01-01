@@ -11,13 +11,62 @@ interface Env {
   LIVE_FEED: DurableObjectNamespace<LiveFeed>;
 }
 
+interface SpeedPoint { t: number; v: number }
+
 /** Broadcasts proxy activity to connected dashboards. Hibernated when idle. */
 export class LiveFeed extends DurableObject {
+  private rates = new Map<string, { v: number; at: number }>();
+  private history: SpeedPoint[] = [];
+  private lastSample = 0;
+
+  private dropStale(now: number): void {
+    while (this.history.length && now - this.history[0].t > 60_000) this.history.shift();
+    for (const [id, rate] of this.rates) {
+      if (now - rate.at > 20_000) this.rates.delete(id);
+    }
+  }
+
+  private snapshot(now: number): string {
+    this.dropStale(now);
+    return JSON.stringify({ type: "speed-history", now, points: this.history });
+  }
+
+  private record(now: number, force: boolean): SpeedPoint | null {
+    this.dropStale(now);
+    if (!force && this.lastSample && now - this.lastSample < 200) return null;
+    let v = 0;
+    for (const rate of this.rates.values()) v += rate.v;
+    this.lastSample = now;
+    const last = this.history[this.history.length - 1];
+    if (last && last.t === now) {
+      last.v = v;
+      return last;
+    }
+    const point = { t: now, v };
+    this.history.push(point);
+    return point;
+  }
+
   async fetch(req: Request): Promise<Response> {
     if (new URL(req.url).pathname === "/push") {
       const msg = await req.text();
+      const now = Date.now();
+      let speed: SpeedPoint | null = null;
+      try {
+        const event = JSON.parse(msg) as { type?: string; id?: string; estRateRecent?: unknown };
+        const id = typeof event.id === "string" ? event.id : "";
+        if (event.type === "progress" && id) {
+          this.rates.set(id, { v: Math.max(0, Number(event.estRateRecent) || 0), at: now });
+        } else if (event.type === "completed" && id) {
+          this.rates.delete(id);
+        }
+        speed = this.record(now, event.type !== "progress");
+      } catch { /* malformed event */ }
+      const outgoing = speed ? [msg, JSON.stringify({ type: "speed", ...speed })] : [msg];
       for (const ws of this.ctx.getWebSockets()) {
-        try { ws.send(msg); } catch { /* socket closing */ }
+        for (const payload of outgoing) {
+          try { ws.send(payload); } catch { /* socket closing */ }
+        }
       }
       return new Response(null, { status: 204 });
     }
@@ -30,7 +79,14 @@ export class LiveFeed extends DurableObject {
       return new Response("expected websocket", { status: 426 });
     }
     this.ctx.acceptWebSocket(pair[1]);
+    try { pair[1].send(this.snapshot(Date.now())); } catch { /* socket opening */ }
     return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    if (typeof message === "string" && message.trim() === "sync") {
+      try { ws.send(this.snapshot(Date.now())); } catch { /* socket closing */ }
+    }
   }
 }
 
@@ -463,6 +519,7 @@ interface ApiKeyRow {
   label: string;
   key_hash: string;
   key_prefix: string;
+  key_value: string | null;
   enabled: number;
   created_at: number;
 }
@@ -473,7 +530,7 @@ async function getSettings(req: Request, env: Env): Promise<Response> {
   const presentedHash = presented === env.DASHBOARD_TOKEN ? null : await sha256Hex(presented);
 
   const keys = await env.DB.prepare(
-    `SELECT k.id, k.kind, k.label, k.key_hash, k.key_prefix, k.enabled, k.created_at,
+    `SELECT k.id, k.kind, k.label, k.key_hash, k.key_prefix, k.key_value, k.enabled, k.created_at,
             COUNT(l.id) AS requests, COALESCE(SUM(l.total_tokens), 0) AS tokens, MAX(l.ts) AS last_used_at
      FROM api_keys k
      LEFT JOIN logs l ON k.kind = 'proxy' AND l.key_label = k.label
@@ -482,7 +539,7 @@ async function getSettings(req: Request, env: Env): Promise<Response> {
 
   return json({
     keys: keys.results.map((k) => ({
-      id: k.id, kind: k.kind, label: k.label, keyPrefix: k.key_prefix,
+      id: k.id, kind: k.kind, label: k.label, keyPrefix: k.key_prefix, key: k.key_value,
       enabled: k.enabled === 1, createdAt: k.created_at,
       requests: k.requests, tokens: k.tokens, lastUsedAt: k.last_used_at,
       isCurrent: presentedHash !== null && k.key_hash === presentedHash,
@@ -507,12 +564,12 @@ async function createKey(req: Request, env: Env): Promise<Response> {
   const key = `${kind === "proxy" ? "sk-proxy-" : "sk-admin-"}${randomHex(24)}`;
   try {
     await env.DB.prepare(
-      "INSERT INTO api_keys (kind, label, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(kind, label, await sha256Hex(key), key.slice(0, 14), Date.now()).run();
+      "INSERT INTO api_keys (kind, label, key_hash, key_prefix, key_value, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).bind(kind, label, await sha256Hex(key), key.slice(0, 14), key, Date.now()).run();
   } catch {
     return json({ error: `a ${kind} key named "${label}" already exists` }, 409);
   }
-  // Plaintext is returned exactly once; only its hash is stored.
+  // Admin-only Settings can reveal this value later; auth still uses the hash.
   return json({ key, kind, label, keyPrefix: key.slice(0, 14) }, 201);
 }
 

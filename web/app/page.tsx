@@ -263,12 +263,12 @@ function TokenChart({ series, mode, bucketMs }: { series: DashboardData["timeser
       aria-label={`Token usage over time: ${series.map((d) => `${chartLabel(d.ts, bucketMs)} ${fmt(d.in_tokens ?? 0)} in, ${fmt(d.out_tokens ?? 0)} out`).join("; ")}`}>
       <defs>
         <linearGradient id="cumFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#9be52b" stopOpacity="0.22" />
-          <stop offset="100%" stopColor="#9be52b" stopOpacity="0" />
+          <stop offset="0%" stopColor="var(--area-stop)" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="var(--area-stop)" stopOpacity="0" />
         </linearGradient>
         <linearGradient id="barIn" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#b6f24a" />
-          <stop offset="100%" stopColor="#76b900" />
+          <stop offset="0%" stopColor="var(--bar-start)" />
+          <stop offset="100%" stopColor="var(--bar-end)" />
         </linearGradient>
       </defs>
       {ticks.map((t) => (
@@ -373,7 +373,7 @@ function TokenChart({ series, mode, bucketMs }: { series: DashboardData["timeser
   );
 }
 
-const SHARE_COLORS = ["#76b900", "#5a8f1a", "#c9d1c2", "#8d9888", "#5f6a5a", "#3f473c", "#2e352b", "#232822"];
+const SHARE_COLORS = ["var(--share-1)", "var(--share-2)", "var(--share-3)", "var(--share-4)", "var(--share-5)", "var(--share-6)", "var(--share-7)", "var(--share-8)"];
 
 function ModelShare({ rows }: { rows: DashboardData["byModel"] }) {
   const total = rows.reduce((a, r) => a + r.tokens, 0);
@@ -436,7 +436,7 @@ interface LiveItem {
 function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
   const W = 760, H = 132, padL = 44, padR = 12, padT = 12, padB = 22;
   const iw = W - padL - padR, ih = H - padT - padB, baseline = padT + ih;
-  const now = history.length ? history[history.length - 1].t : Date.now();
+  const now = Date.now();
   const start = now - 60_000;
   const points = history.filter((p) => p.t >= start);
   const latest = points[points.length - 1]?.v ?? 0;
@@ -479,7 +479,7 @@ function LiveSpeedChart({ history }: { history: { t: number; v: number }[] }) {
   );
 }
 
-function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; now: number }) {
+function LivePanel({ items, status, now, history }: { items: LiveItem[]; status: string; now: number; history: { t: number; v: number }[] }) {
   const runningItems = items.filter((i) => i.state === "running");
   const ordered = [...items].sort((a, b) => {
     const rank = (i: LiveItem) => (i.state === "running" ? 0 : 1);
@@ -498,22 +498,6 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
   const liveTotalRate = sumRunning((i) => i.estRateRecent ?? 0);
   const mixTotal = liveThink + liveText + liveTool;
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [speedHistory, setSpeedHistory] = useState<{ t: number; v: number }[]>([]);
-  const rateRef = useRef(0);
-  rateRef.current = Math.max(0, liveTotalRate);
-  useEffect(() => {
-    const sample = () => {
-      const t = Date.now();
-      setSpeedHistory((prev) => {
-        const next = [...prev, { t, v: rateRef.current }];
-        while (next.length > 0 && t - next[0].t > 60_000) next.shift();
-        return next;
-      });
-    };
-    sample();
-    const id = setInterval(sample, 500);
-    return () => clearInterval(id);
-  }, []);
   const toggle = (id: string) =>
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -579,7 +563,7 @@ function LivePanel({ items, status, now }: { items: LiveItem[]; status: string; 
           </p>
         </>
       ) : null}
-      {showSpeedChart ? <LiveSpeedChart history={speedHistory} /> : null}
+      {showSpeedChart ? <LiveSpeedChart history={history} /> : null}
       {ordered.length === 0 ? (
         <p className="empty">No requests in flight. Active and recently finished requests will appear here.</p>
       ) : (
@@ -747,6 +731,7 @@ export default function Page() {
   const [recentPage, setRecentPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [liveItems, setLiveItems] = useState<LiveItem[]>([]);
+  const [speedHistory, setSpeedHistory] = useState<{ t: number; v: number }[]>([]);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [now, setNow] = useState(() => Date.now());
   const tokenRef = useRef<string | null>(null);
@@ -819,6 +804,29 @@ export default function Page() {
     const url = `${API_URL.replace(/^https:\/\//, "wss://").replace(/^http:\/\//, "ws://")}/api/live?token=${encodeURIComponent(token)}`;
 
     const handle = (ev: Record<string, unknown>) => {
+      if (ev.type === "speed-history") {
+        const points = Array.isArray(ev.points)
+          ? ev.points
+              .map((p) => p as { t?: unknown; v?: unknown })
+              .map((p) => ({ t: Number(p.t), v: Number(p.v) }))
+              .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v))
+          : [];
+        setSpeedHistory(points);
+        return;
+      }
+      if (ev.type === "speed") {
+        const t = Number(ev.t), v = Math.max(0, Number(ev.v) || 0);
+        if (!Number.isFinite(t)) return;
+        setSpeedHistory((prev) => {
+          if (prev.length && t < prev[prev.length - 1].t) return prev;
+          const next = prev.length && prev[prev.length - 1].t === t
+            ? [...prev.slice(0, -1), { t, v }]
+            : [...prev, { t, v }];
+          while (next.length && t - next[0].t > 60_000) next.shift();
+          return next;
+        });
+        return;
+      }
       const id = String(ev.id ?? "");
       if (!id) return;
       if (ev.type === "started") {
@@ -923,9 +931,14 @@ export default function Page() {
         if (!closed) retry = setTimeout(connect, 2000);
       };
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && ws?.readyState === WebSocket.OPEN) ws.send("sync");
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     connect();
     return () => {
       closed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       if (retry) clearTimeout(retry);
       ws?.close();
     };
@@ -994,7 +1007,6 @@ export default function Page() {
       <div className="main-col">
       <header className="page-head">
         <div>
-          <p className="page-eyebrow">Overview</p>
           <h1 className="page-title">Usage</h1>
           <p className="muted page-sub">
             <span className="live-dot" aria-hidden="true" />
@@ -1044,7 +1056,7 @@ export default function Page() {
             <Stat label="Avg first token" value={s.avg_ttft_ms > 0 ? fmtMs(s.avg_ttft_ms) : "—"} sub={`avg total latency ${fmtMs(s.avg_latency_ms)}`} />
           </section>
 
-          <LivePanel items={displayItems} status={liveStatus} now={now} />
+          <LivePanel items={displayItems} status={liveStatus} now={now} history={speedHistory} />
 
           {s.requests === 0 ? <Onboarding /> : null}
 
@@ -1115,8 +1127,8 @@ export default function Page() {
                 </div>
                 {chartMode === "buckets" ? (
                   <div className="chart-legend">
-                    <span><span className="legend-dot" style={{ background: "#8fce00" }} />Input</span>
-                    <span><span className="legend-dot" style={{ background: "#c9d1c2" }} />Output</span>
+                    <span><span className="legend-dot" style={{ background: "var(--chart-in)" }} />Input</span>
+                    <span><span className="legend-dot" style={{ background: "var(--chart-out)" }} />Output</span>
                     <span className="muted">{fmt(s.prompt_tokens)} in · {fmt(s.completion_tokens)} out</span>
                   </div>
                 ) : null}

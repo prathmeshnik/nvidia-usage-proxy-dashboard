@@ -75,6 +75,7 @@ export interface ApiKeyMeta {
   kind: KeyKind;
   label: string;
   keyPrefix: string;
+  key: string | null;
   enabled: boolean;
   createdAt: number;
   requests: number;

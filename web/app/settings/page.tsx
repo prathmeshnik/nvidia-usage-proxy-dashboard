@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  API_URL,
   createKey,
   deleteKey,
   fetchSettings,
@@ -15,6 +16,40 @@ import { clearDashboardToken, useDashboardToken } from "@/lib/useDashboardToken"
 import Sidebar from "@/components/Sidebar";
 
 const fmt = (n: number) => new Intl.NumberFormat().format(Math.round(n));
+
+function KeySecret({ value, prefix }: { value: string | null; prefix: string }) {
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  if (!value) {
+    return (
+      <span className="key-prefix" title="This key was created before keys were saved server-side. Delete and recreate it to make it viewable.">
+        {prefix}… — recreate to view
+      </span>
+    );
+  }
+  return (
+    <span className="key-secret">
+      <code>{revealed ? value : `${prefix}…`}</code>
+      <button type="button" className="copy-btn" onClick={() => setRevealed((v) => !v)}>
+        {revealed ? "Hide" : "Reveal"}
+      </button>
+      <button
+        type="button"
+        className="copy-btn"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(value);
+            setCopied(true);
+          } catch {
+            setCopied(false);
+          }
+        }}
+      >
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </span>
+  );
+}
 
 function KeySection({
   kind,
@@ -60,8 +95,7 @@ function KeySection({
       {created ? (
         <div className="secret-once" role="alert">
           <p>
-            <strong>New {kind} key created — shown once.</strong> Copy it into your password manager now; it cannot be
-            retrieved later (only its hash is stored).
+            <strong>New {kind} key created.</strong> You can reveal or copy it from the list below at any time.
           </p>
           <div className="secret-row">
             <code>{created}</code>
@@ -117,7 +151,7 @@ function KeySection({
                 <span className="key-label">{k.label}</span>
                 {k.isCurrent ? <span className="badge">this session</span> : null}
                 <span className={`badge ${k.enabled ? "badge-on" : "badge-off"}`}>{k.enabled ? "enabled" : "disabled"}</span>
-                <code className="key-prefix">{k.keyPrefix}…</code>
+                <KeySecret value={k.key} prefix={k.keyPrefix} />
               </span>
               <span className="key-meta">
                 created {new Date(k.createdAt).toLocaleDateString()}
@@ -160,6 +194,7 @@ export default function SettingsPage() {
   const token = useDashboardToken();
   const [data, setData] = useState<SettingsData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [endpointCopied, setEndpointCopied] = useState(false);
 
   const load = useCallback(async () => {
     if (!token) return;
@@ -200,6 +235,9 @@ export default function SettingsPage() {
 
   const proxyKeys = (data?.keys ?? []).filter((k) => k.kind === "proxy");
   const adminKeys = (data?.keys ?? []).filter((k) => k.kind === "admin");
+  const activeProxy = proxyKeys.filter((k) => k.enabled).length;
+  const activeAdmin = adminKeys.filter((k) => k.enabled).length;
+  const endpoint = `${API_URL}/v1`;
 
   return (
     <main className="wrap">
@@ -207,9 +245,8 @@ export default function SettingsPage() {
       <div className="main-col">
       <header className="page-head">
         <div>
-          <p className="page-eyebrow">Configuration</p>
           <h1 className="page-title">Settings</h1>
-          <p className="muted page-sub"><span className="live-dot" aria-hidden="true" />Keys are stored hashed — full values are shown only once, at creation.</p>
+          <p className="muted page-sub"><span className="live-dot" aria-hidden="true" />Manage proxy keys, dashboard tokens, and the upstream NVIDIA connection.</p>
         </div>
       </header>
 
@@ -218,47 +255,95 @@ export default function SettingsPage() {
 
       {data ? (
         <>
-          <KeySection
-            kind="proxy"
-            title="Proxy API keys"
-            description="Clients (OpenCode, scripts) authenticate to the proxy with these instead of your NVIDIA key. Usage below is aggregated from the request log."
-            rows={proxyKeys}
-            token={token}
-            reload={load}
-            showUsage
-          />
-          {data.env.proxyKeyLabels.length > 0 ? (
-            <p className="muted env-note">
-              Also active from the <code>PROXY_API_KEY</code> secret: {data.env.proxyKeyLabels.join(", ")}. These are managed with{" "}
-              <code>wrangler secret put</code>, not here.
-            </p>
-          ) : null}
-
-          <KeySection
-            kind="admin"
-            title="Dashboard tokens"
-            description="Anyone with one of these tokens can open this dashboard and manage keys. Create a spare before rotating or deleting one — the token you are signed in with is protected from deletion."
-            rows={adminKeys}
-            token={token}
-            reload={load}
-            showUsage={false}
-          />
-
-          <section className="panel">
-            <h2>Upstream NVIDIA key</h2>
-            <p className="muted section-desc">
-              {data.env.nvidiaKeyConfigured
-                ? "Configured as the NVIDIA_API_KEY Worker secret. Its value is never displayed or sent to the browser."
-                : "Not configured — set it with the command below."}{" "}
-              Rotate it any time (old clients keep working, they only hold proxy keys):
-            </p>
-            <pre className="cmd-box">cd worker
-npx wrangler secret put NVIDIA_API_KEY</pre>
-            <p className="muted">
-              Dashboard login via environment secret: {data.env.dashboardTokenConfigured ? "configured (DASHBOARD_TOKEN)" : "not set"}.
-              Rotate the same way with <code>npx wrangler secret put DASHBOARD_TOKEN</code> — admin tokens above keep working.
-            </p>
+          <section className="settings-stats" aria-label="Access summary">
+            <div className="setting-stat">
+              <span className="setting-stat-label">Proxy API keys</span>
+              <strong>{activeProxy} <small>of {proxyKeys.length} active</small></strong>
+              <span className="setting-stat-sub">Used by clients to authenticate to the proxy</span>
+            </div>
+            <div className="setting-stat">
+              <span className="setting-stat-label">Dashboard tokens</span>
+              <strong>{activeAdmin} <small>of {adminKeys.length} active</small></strong>
+              <span className="setting-stat-sub">
+                {data.env.dashboardTokenConfigured ? "Environment DASHBOARD_TOKEN is also configured" : "No environment token configured"}
+              </span>
+            </div>
+            <div className="setting-stat">
+              <span className="setting-stat-label">Upstream NVIDIA key</span>
+              <strong className={data.env.nvidiaKeyConfigured ? "ok" : "bad"}>{data.env.nvidiaKeyConfigured ? "Configured" : "Missing"}</strong>
+              <span className="setting-stat-sub">Stored as the NVIDIA_API_KEY Worker secret</span>
+            </div>
           </section>
+
+          <div className="settings-grid">
+            <div className="settings-main">
+              <KeySection
+                kind="proxy"
+                title="Proxy API keys"
+                description="Clients (OpenCode, scripts) authenticate to the proxy with these instead of your NVIDIA key. Usage below is aggregated from the request log."
+                rows={proxyKeys}
+                token={token}
+                reload={load}
+                showUsage
+              />
+              {data.env.proxyKeyLabels.length > 0 ? (
+                <p className="muted env-note">
+                  Also active from the <code>PROXY_API_KEY</code> secret: {data.env.proxyKeyLabels.join(", ")}. These are managed with{" "}
+                  <code>wrangler secret put</code>, not here.
+                </p>
+              ) : null}
+
+              <KeySection
+                kind="admin"
+                title="Dashboard tokens"
+                description="Anyone with one of these tokens can open this dashboard and manage keys. Create a spare before rotating or deleting one — the token you are signed in with is protected from deletion."
+                rows={adminKeys}
+                token={token}
+                reload={load}
+                showUsage={false}
+              />
+            </div>
+
+            <aside className="settings-side">
+              <section className="panel">
+                <h2>Proxy endpoint</h2>
+                <p className="muted section-desc">Point OpenAI-compatible clients here and use a proxy key as the Bearer token.</p>
+                <div className="endpoint-box">
+                  <code>{endpoint}</code>
+                  <button
+                    type="button"
+                    className="copy-btn"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(endpoint);
+                        setEndpointCopied(true);
+                        setTimeout(() => setEndpointCopied(false), 1600);
+                      } catch { /* clipboard unavailable */ }
+                    }}
+                  >
+                    {endpointCopied ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <p className="muted">Keys created here are active immediately. Disable or delete one to revoke access.</p>
+              </section>
+
+              <section className="panel">
+                <h2>Upstream NVIDIA key</h2>
+                <p className="muted section-desc">
+                  {data.env.nvidiaKeyConfigured
+                    ? "Configured as the NVIDIA_API_KEY Worker secret. Its value is never displayed or sent to the browser."
+                    : "Not configured — set it with the command below."}{" "}
+                  Rotate it any time; old clients keep working because they only hold proxy keys.
+                </p>
+                <pre className="cmd-box">cd worker
+npx wrangler secret put NVIDIA_API_KEY</pre>
+                <p className="muted">
+                  Dashboard login via environment secret: {data.env.dashboardTokenConfigured ? "configured (DASHBOARD_TOKEN)" : "not set"}.
+                  Rotate it with <code>npx wrangler secret put DASHBOARD_TOKEN</code> — admin tokens above keep working.
+                </p>
+              </section>
+            </aside>
+          </div>
         </>
       ) : null}
       </div>

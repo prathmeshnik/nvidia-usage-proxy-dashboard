@@ -120,7 +120,6 @@ export default function ModelsPage() {
       <div className="main-col">
         <header className="page-head">
           <div>
-            <p className="page-eyebrow">Catalog</p>
             <h1 className="page-title">Models</h1>
             <p className="muted page-sub">Everything NVIDIA currently serves on your key, via the proxy’s cached catalog.</p>
           </div>

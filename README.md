@@ -224,18 +224,19 @@ variable.)
 
 ## 7. Settings page (key management)
 
-The dashboard's **Settings** page creates/revokes proxy keys and admin
-(dashboard login) tokens. Keys are stored in D1 as SHA-256 hashes — the full
-value is shown exactly once, at creation. The NVIDIA upstream key and the
-optional env fallback keys stay in Worker secrets (Cloudflare cannot return
-secret values), so Settings displays them as status only.
+The dashboard's **Settings** page creates, reveals, copies, disables, and
+deletes proxy keys and admin (dashboard login) tokens. Generated keys are
+stored in D1 both as a SHA-256 hash (used for authentication) and as a value
+readable only by an authenticated Settings request. Keys created before
+`0005_key_value.sql` cannot be recovered; delete and recreate them to reveal
+them. The NVIDIA upstream key and the optional env fallback keys stay in
+Worker secrets (Cloudflare cannot return secret values), so Settings displays
+them as status only.
 
-After pulling these changes, apply the new migration and redeploy the Worker:
+Apply pending migrations and redeploy with the repo-root script:
 
 ```bash
-cd worker
-npm run db:migrate:remote   # applies 0002_api_keys.sql
-npm run deploy
+./deploy.sh
 ```
 
 Your existing `PROXY_API_KEY` / `DASHBOARD_TOKEN` secrets keep working
