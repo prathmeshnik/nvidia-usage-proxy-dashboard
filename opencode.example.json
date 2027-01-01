@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "nvidia-proxy": {
+      "name": "NVIDIA via usage proxy",
+      "env": ["NVIDIA_PROXY_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://<your-worker-subdomain>.workers.dev/v1",
+        "apiKey": "{env:NVIDIA_PROXY_KEY}"
+      },
+      "discovery": { "format": "openai" }
+    }
+  }
+}

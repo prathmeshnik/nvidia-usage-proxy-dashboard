@@ -1,0 +1,131 @@
+export interface Summary {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  avg_latency_ms: number;
+  avg_ttft_ms: number;
+  avg_tps: number;
+  errors: number;
+  missing_usage: number;
+}
+
+export interface DayPoint {
+  day: string;
+  requests: number;
+  tokens: number;
+  in_tokens?: number;
+  out_tokens?: number;
+}
+
+export interface BreakdownRow {
+  model?: string;
+  key_label?: string;
+  requests: number;
+  tokens: number;
+}
+
+export interface LogRow {
+  ts: number;
+  key_label: string;
+  path: string;
+  model: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  status: number;
+  latency_ms: number;
+  ttft_ms: number | null;
+  gen_ms: number | null;
+  stream: number;
+}
+
+export interface DashboardData {
+  rangeDays: number;
+  summary: Summary;
+  timeseries: DayPoint[];
+  byModel: BreakdownRow[];
+  byKey: BreakdownRow[];
+  recent: LogRow[];
+}
+
+export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787").replace(/\/$/, "");
+
+export type KeyKind = "proxy" | "admin";
+
+export interface ApiKeyMeta {
+  id: number;
+  kind: KeyKind;
+  label: string;
+  keyPrefix: string;
+  enabled: boolean;
+  createdAt: number;
+  requests: number;
+  tokens: number;
+  lastUsedAt: number | null;
+  isCurrent: boolean;
+}
+
+export interface SettingsData {
+  keys: ApiKeyMeta[];
+  env: {
+    nvidiaKeyConfigured: boolean;
+    dashboardTokenConfigured: boolean;
+    proxyKeyLabels: string[];
+  };
+}
+
+async function authed(token: string, path: string, init?: RequestInit): Promise<Response> {
+  return fetch(`${API_URL}${path}`, {
+    ...init,
+    headers: { "X-Dashboard-Token": token, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+}
+
+export async function fetchSettings(token: string): Promise<SettingsData> {
+  const res = await authed(token, "/api/settings");
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`settings API returned ${res.status}`);
+  return res.json() as Promise<SettingsData>;
+}
+
+export async function createKey(token: string, kind: KeyKind, label: string): Promise<string> {
+  const res = await authed(token, "/api/keys", { method: "POST", body: JSON.stringify({ kind, label }) });
+  const body = (await res.json().catch(() => ({}))) as { key?: string; error?: string };
+  if (!res.ok || !body.key) throw new Error(body.error ?? `create key failed (${res.status})`);
+  return body.key;
+}
+
+export async function setKeyEnabled(token: string, id: number, enabled: boolean): Promise<void> {
+  const res = await authed(token, `/api/keys/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `update failed (${res.status})`);
+  }
+}
+
+export async function deleteKey(token: string, id: number): Promise<void> {
+  const res = await authed(token, `/api/keys/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `delete failed (${res.status})`);
+  }
+}
+
+export async function fetchModels(token: string): Promise<string[]> {
+  const res = await authed(token, "/api/models");
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`models API returned ${res.status}`);
+  const body = (await res.json()) as { models?: string[] };
+  return body.models ?? [];
+}
+
+export async function fetchDashboard(token: string, days: number): Promise<DashboardData> {
+  const res = await fetch(`${API_URL}/api/dashboard?days=${days}`, {
+    headers: { "X-Dashboard-Token": token },
+    cache: "no-store",
+  });
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(`dashboard API returned ${res.status}`);
+  return res.json() as Promise<DashboardData>;
+}

@@ -1,0 +1,31 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "nvidia-usage-proxy",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-09-01",
+	"vars": {
+		"NVIDIA_BASE_URL": "https://integrate.api.nvidia.com"
+	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "LIVE_FEED",
+				"class_name": "LiveFeed"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["LiveFeed"]
+		}
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "nvidia-usage",
+			"database_id": "19764dd3-f2c4-47be-b23c-99125f14e4f2",
+			"migrations_dir": "migrations"
+		}
+	]
+}

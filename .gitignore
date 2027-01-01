@@ -1,0 +1,45 @@
+# Dependencies and build output
+node_modules/
+.next/
+out/
+dist/
+.vercel/
+.turbo/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# Cloudflare / Wrangler local state
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Environment files and secrets (templates remain tracked)
+.env
+.env.*
+!.env.example
+!.env.local.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_rsa.*
+
+# Logs and local databases
+*.log
+logs/
+*.sqlite
+*.sqlite3
+*.db
+
+# Editor / OS / temporary files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+tmp/
+temp/

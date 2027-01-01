@@ -1,0 +1,4 @@
+# Copy to .dev.vars for `wrangler dev` only. Deployed secrets use `wrangler secret put`.
+NVIDIA_API_KEY=nvapi-...
+PROXY_API_KEY=opencode:sk-proxy-replace-me
+DASHBOARD_TOKEN=replace-with-a-long-random-password
